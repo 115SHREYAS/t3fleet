@@ -73,7 +73,7 @@ fn lookup(db: &Connection, run_id: Uuid) -> Result<Option<Run>, Reason> {
     Ok(Some(run))
 }
 
-fn scoped(db: &Connection, owner: &RunOwner) -> Result<Run, Reason> {
+pub(super) fn scoped(db: &Connection, owner: &RunOwner) -> Result<Run, Reason> {
     let run = lookup(db, owner.run_id)?.ok_or(Reason::InvalidInput)?;
     if &run.budget().owner != owner {
         return Err(Reason::IdentityMismatch);
@@ -142,28 +142,52 @@ impl Database {
     ) -> Result<Change, Reason> {
         self.transaction(|db| {
             let mut run = scoped(db, owner)?;
-            let identity = claim(id, &event);
-            let json = serde_json::to_string(&event).map_err(storage)?;
-            if run.apply(id, event, now)? == Change::Replay {
-                return Ok(Change::Replay);
-            }
-            let changed = db
-                .execute(
-                    "INSERT INTO run_events(run_id, reservation_id, event, recorded_at, claim)
-                 VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(claim) DO NOTHING",
-                    params![
-                        owner.run_id.to_string(),
-                        id.to_string(),
-                        json,
-                        now,
-                        identity
-                    ],
-                )
-                .map_err(storage)?;
-            if changed != 1 {
+            // Managed reservations can only advance with their simulator receipt.
+            let resource = match &event {
+                BudgetEvent::Bind(key) => Some(&key.resource),
+                _ => None,
+            };
+            let managed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM temporary_operations WHERE operation=?1 OR resource=?2)",
+                params![id.to_string(), resource], |r| r.get(0),
+            ).map_err(storage)?;
+            if managed {
                 return Err(Reason::IdConflict);
             }
-            Ok(Change::Applied)
+            record(db, &mut run, id, event, now)
         })
     }
+}
+
+/// Apply a run event inside the caller's immediate transaction. The caller must
+/// discard the private Run and roll back the transaction on error.
+pub(super) fn record(
+    db: &Connection,
+    run: &mut Run,
+    id: Uuid,
+    event: BudgetEvent,
+    now: u64,
+) -> Result<Change, Reason> {
+    let identity = claim(id, &event);
+    let json = serde_json::to_string(&event).map_err(storage)?;
+    if run.apply(id, event, now)? == Change::Replay {
+        return Ok(Change::Replay);
+    }
+    let changed = db
+        .execute(
+            "INSERT INTO run_events(run_id, reservation_id, event, recorded_at, claim)
+                 VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(claim) DO NOTHING",
+            params![
+                run.budget().owner.run_id.to_string(),
+                id.to_string(),
+                json,
+                now,
+                identity
+            ],
+        )
+        .map_err(storage)?;
+    if changed != 1 {
+        return Err(Reason::IdConflict);
+    }
+    Ok(Change::Applied)
 }

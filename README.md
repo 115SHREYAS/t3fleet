@@ -53,6 +53,21 @@ let activity = run.activity(now);
 - Observe records half-open billable or nonbillable provider intervals. Fleet rounds the union of billable seconds once per resource, at a fixed integer price in millionths of the named currency per started unit. Missing observations stay unknown. Supply a known upper-bound rate covering all charges or leave pricing unknown to block admission.
 - End frees capacity on confirmed termination. Bills are revisioned, nondecreasing cumulative totals for that resource in the same currency. Partial bills count toward the hold. A final total after End replaces the hold, even if runtime observations are incomplete. Estimates are independent. Unexpected partial prices and exceeded limits block admissions and call for review. No expiry stops a resource.
 
+## Simulated temporary environments
+
+Opt in with `t3fleet_local::temporary::SimulatedFleet` and an open run. The fake provider stores independent receipts in the same local database. No CLI, cloud account or T3 link is contacted. The [lifecycle tests](crates/local/tests/temporary.rs) exercise allocation, restart and cleanup.
+
+```rust
+let fleet = SimulatedFleet::new(&db, request.provider, &request.account)?;
+let batch = fleet.allocate(&owner, &operation_ids, request.clone(), now)?;
+let inventory = fleet.inventory(&owner, now)?;
+```
+
+- Supply one stable UUID per resource. Fleet reserves the whole batch before the first create. Check each allocation’s status even on retry. `batch.stopped` describes an interruption to this call. Replaying a request reads the current outcomes without creating again. Keep new UUIDs separate from retries.
+- After an interruption or storage error, reopen the same registry and inspect the run inventory. Call `fleet.reconcile(&owner, id, now)` for interrupted operations. This abandons unissued holds, checks issued attempts against the simulator and records observed runtime. Uncertain creations and retirements retain their cleanup obligations. Use the lifecycle API for these reservations, which are protected from direct ledger edits.
+- Only `Active` entries are placement candidates. `fleet.destination(&owner, id, duration_secs, now)` checks the remaining budget and returns the exact simulated key and environment. These stay separate from onboarded machines. A future scheduler must recheck inside its assignment transaction.
+- Once work has ended, explicitly confirm `fleet.cleanup(&target, true, now)` against the original target. The simulator charges for the interval through confirmed retirement at the quoted rate. Reconcile a lost reply before retrying cleanup. Preserve the registry and settle open obligations before downgrading.
+
 ## Build
 
 On an Ubuntu 24.04 Boat host, run `bash scripts/boat.sh setup` once and then `bash scripts/boat.sh build`. See [Boat build setup](docs/boat-build.md) for the project-local toolchain, runtime checks and output locations.

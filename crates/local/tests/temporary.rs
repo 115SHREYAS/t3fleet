@@ -1,0 +1,384 @@
+use rusqlite::Connection;
+use std::sync::Arc;
+use t3fleet_core::{
+    AllocationState, BudgetEvent, Change, Cost, Kind, Money, Rate, Reason, ReservationRequest,
+    RunBudget, RunOwner, Store,
+};
+use t3fleet_core::{Coordinator, Machine, Observation, Provider};
+use t3fleet_local::{
+    Database,
+    temporary::{SimulatedFleet, Status::*},
+};
+use uuid::Uuid;
+
+fn usd(micros: u64) -> Money {
+    Money {
+        currency: "USD".into(),
+        micros,
+    }
+}
+
+fn request() -> ReservationRequest {
+    ReservationRequest {
+        provider: Kind::Boat,
+        account: "account".into(),
+        duration_secs: 120,
+        rate: Some(Rate {
+            price: usd(10),
+            unit_secs: 60,
+        }),
+    }
+}
+
+fn open(db: &Database) -> RunOwner {
+    let owner = RunOwner {
+        run_id: Uuid::from_u128(10),
+        origin: "local".into(),
+        project: "fleet".into(),
+    };
+    let budget = RunBudget {
+        owner: owner.clone(),
+        max_resources: 3,
+        duration_secs: 300,
+        limit: usd(60),
+    };
+    assert_eq!(db.open_run(budget, 10), Ok(Change::Applied));
+    owner
+}
+
+fn simulate(db: &Database) -> SimulatedFleet<'_> {
+    SimulatedFleet::new(db, Kind::Boat, "account").unwrap()
+}
+
+fn count(sql: &Connection) -> u32 {
+    sql.query_row("SELECT count(*) FROM simulated_resources", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn third_refused_keeps_two_distinct_obligations_and_settles_only_confirmed_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = open(&db);
+    let sql = Connection::open(&path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON simulated_resources
+         WHEN (SELECT count(*) FROM simulated_resources)=2 BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let ids = [1, 2, 3].map(Uuid::from_u128);
+    let batch = simulate(&db).allocate(&owner, &ids, request(), 20).unwrap();
+    assert_eq!(batch.stopped, Some(Reason::ProviderFailed));
+    let items = batch.allocations;
+    assert_eq!(
+        items.iter().map(|a| a.status).collect::<Vec<_>>(),
+        [Active, Active, Unused]
+    );
+    assert!(
+        items[0].cleanup_required() && items[1].cleanup_required() && !items[2].cleanup_required()
+    );
+    let a = &items[0].target;
+    let b = &items[1].target;
+    assert_ne!(a.key, b.key);
+    assert_ne!(a.environment, b.environment);
+    assert_eq!(db.load().unwrap().machines.len(), 2);
+    let run = db.inspect_run(&owner).unwrap();
+    let fleet = simulate(&db);
+    assert_eq!(fleet.destination(&owner, ids[0], 10, 21).as_ref(), Ok(a));
+    assert_eq!(fleet.destination(&owner, ids[1], 10, 21).as_ref(), Ok(b));
+    assert_eq!(
+        fleet.destination(&owner, ids[1], 120, 21),
+        Err(Reason::Deadline)
+    );
+    assert_eq!(run.activity(21).occupied, 2);
+    assert_eq!(run.activity(21).cost.outstanding, 40);
+    assert_eq!(count(&sql), 2);
+    drop(db);
+
+    let db = Database::open(&path).unwrap();
+    let fleet = simulate(&db);
+    assert_eq!(
+        fleet
+            .allocate(&owner, &ids, request(), 30)
+            .unwrap()
+            .allocations,
+        items
+    );
+    assert_eq!(fleet.cleanup(a, false, 30), Err(Reason::Declined));
+    let mut other = a.clone();
+    other.owner.origin = "unknown".into();
+    assert_eq!(
+        fleet.cleanup(&other, true, 30),
+        Err(Reason::IdentityMismatch)
+    );
+    other = b.clone();
+    other.operation = a.operation;
+    assert_eq!(
+        fleet.cleanup(&other, true, 30),
+        Err(Reason::IdentityMismatch)
+    );
+
+    // A user-managed machine with the same display name never becomes a target.
+    let mut registry = db.load().unwrap();
+    registry.machines[0].machine.name = a.key.resource.clone();
+    db.save(&registry).unwrap();
+    fleet.reconcile(&owner, ids[0], 40).unwrap();
+    assert_eq!(db.run_activity(40).unwrap()[0].cost.estimated, 10);
+    assert_eq!(fleet.cleanup(a, true, 39), Err(Reason::InvalidInput));
+    let retired = fleet.cleanup(a, true, 50).unwrap();
+    assert_eq!(retired.status, Retired);
+    assert_eq!(fleet.cleanup(a, true, 90), Ok(retired));
+    let activity = db.run_activity(90).unwrap().pop().unwrap();
+    assert_eq!(activity.occupied, 1);
+    assert_eq!(activity.reservations[0].runtime_secs, 30);
+    assert_eq!(activity.reservations[0].state, AllocationState::Settled);
+    assert_eq!(
+        activity.cost,
+        Cost {
+            estimated: 10,
+            confirmed: 10,
+            outstanding: 20
+        }
+    );
+    fleet.cleanup(b, true, 90).unwrap();
+    assert_eq!(
+        db.run_activity(90).unwrap()[0].cost,
+        Cost {
+            estimated: 30,
+            confirmed: 30,
+            outstanding: 0
+        }
+    );
+    assert_eq!(
+        db.load().unwrap().machines[0].machine,
+        registry.machines[0].machine
+    );
+    let replay = fleet.allocate(&owner, &ids, request(), 110).unwrap();
+    assert!(replay.allocations.iter().all(|a| !a.cleanup_required()));
+    assert_eq!(count(&sql), 2);
+}
+
+struct NoPower;
+#[async_trait::async_trait]
+impl Provider for NoPower {
+    async fn inspect(&self, _: &Machine) -> Result<Observation, Reason> {
+        panic!("no power inspection")
+    }
+    async fn wake(&self, _: &Machine) -> Result<(), Reason> {
+        panic!("no wake")
+    }
+}
+
+#[test]
+fn lost_create_and_retire_replies_recover_without_a_second_mutation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Arc::new(Database::open(&path).unwrap());
+    let core = Coordinator::open(db.clone(), Arc::new(NoPower)).unwrap();
+    let owner = open(&db);
+    let sql = Connection::open(&path).unwrap();
+    let ids = [1, 2, 3].map(Uuid::from_u128);
+    // The second resource exists, but Fleet cannot record the reply.
+    sql.execute_batch(
+        "CREATE TRIGGER lost BEFORE INSERT ON run_events
+         WHEN (SELECT count(*) FROM simulated_resources)=2 AND json_type(NEW.event,'$.Bind') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT,'lost'); END;"
+    ).unwrap();
+    let batch = simulate(&db).allocate(&owner, &ids, request(), 20).unwrap();
+    assert_eq!(batch.stopped, Some(Reason::Storage));
+    assert_eq!(
+        batch
+            .allocations
+            .iter()
+            .map(|a| a.status)
+            .collect::<Vec<_>>(),
+        [Active, Creating, Unused]
+    );
+    assert!(batch.allocations[1].cleanup_required());
+    let pending = &batch.allocations[1].target;
+    assert_eq!(count(&sql), 2);
+    let activity = db.run_activity(30).unwrap().pop().unwrap();
+    assert_eq!(activity.occupied, 2);
+    assert_eq!(activity.reservations[1].state, AllocationState::Pending);
+    assert_eq!(activity.reservations[2].issued_at, None);
+    assert_eq!(activity.cost.outstanding, 40);
+    assert_eq!(
+        db.record_run(&owner, ids[1], BudgetEvent::ConfirmUnused, 30),
+        Err(Reason::IdConflict)
+    );
+    drop(core);
+    drop(db);
+
+    sql.execute_batch("DROP TRIGGER lost;").unwrap();
+    let db = Arc::new(Database::open(&path).unwrap());
+    let core = Coordinator::open(db.clone(), Arc::new(NoPower)).unwrap();
+    assert_eq!(core.snapshot().unwrap().machines.len(), 2);
+    drop(core);
+    let fleet = simulate(&db);
+    assert_eq!(fleet.inventory(&owner, 30).unwrap(), batch.allocations);
+    assert_eq!(
+        fleet
+            .allocate(&owner, &ids, request(), 30)
+            .unwrap()
+            .allocations,
+        batch.allocations
+    );
+    assert_eq!(
+        fleet.cleanup(pending, true, 30),
+        Err(Reason::UnknownOutcome)
+    );
+    let found = fleet.reconcile(&owner, ids[1], 30).unwrap();
+    assert_eq!(&found.target, pending);
+    assert_eq!(found.status, Active);
+    assert_eq!(fleet.reconcile(&owner, ids[1], 30), Ok(found));
+    assert_eq!(count(&sql), 2);
+    sql.execute_batch(
+        "CREATE TRIGGER lost BEFORE INSERT ON run_events
+         WHEN json_type(NEW.event,'$.Observe.report.Bill') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT,'lost'); END;",
+    )
+    .unwrap();
+    assert_eq!(fleet.cleanup(pending, true, 45), Err(Reason::Storage));
+    assert_eq!(fleet.inventory(&owner, 45).unwrap()[1].status, Retiring);
+    assert_eq!(db.run_activity(45).unwrap()[0].occupied, 2);
+    assert_eq!(
+        fleet.destination(&owner, ids[1], 1, 45),
+        Err(Reason::NotRunning)
+    );
+    drop(db);
+
+    sql.execute_batch("DROP TRIGGER lost;").unwrap();
+    let db = Database::open(&path).unwrap();
+    let fleet = simulate(&db);
+    let recovered = fleet.reconcile(&owner, ids[1], 100).unwrap();
+    assert_eq!(recovered.status, Retired);
+    assert!(!recovered.cleanup_required());
+    assert_eq!(fleet.cleanup(pending, true, 105), Ok(recovered));
+    let activity = db.run_activity(105).unwrap().pop().unwrap();
+    assert_eq!(activity.reservations[1].runtime_secs, 25);
+    assert_eq!(activity.reservations[1].unknown_secs, 0);
+    assert_eq!(
+        activity.cost,
+        Cost {
+            estimated: 10,
+            confirmed: 10,
+            outstanding: 20
+        }
+    );
+    assert_eq!(count(&sql), 2);
+}
+
+#[test]
+fn admission_is_atomic_and_never_adopts_an_existing_reservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = open(&db);
+    let fleet = simulate(&db);
+    let ids = [1, 2, 3, 4].map(Uuid::from_u128);
+    let reject = |ops: &[Uuid], quote| fleet.allocate(&owner, ops, quote, 20).unwrap_err();
+    let mut quote = request();
+    quote.rate = None;
+    assert_eq!(reject(&ids, quote), Reason::UnknownRate);
+    quote = request();
+    quote.duration_secs = 121;
+    assert_eq!(reject(&ids[..3], quote), Reason::BudgetExceeded);
+    assert_eq!(reject(&ids, request()), Reason::Capacity);
+    assert_eq!(reject(&[ids[0]; 2], request()), Reason::InvalidInput);
+    quote = request();
+    quote.provider = Kind::Instabox;
+    assert!(!fleet.supports(&quote));
+    assert_eq!(reject(&ids, quote), Reason::SetupRequired);
+    assert!(db.run_activity(20).unwrap()[0].reservations.is_empty());
+    assert_eq!(
+        db.record_run(&owner, ids[0], BudgetEvent::Reserve(request()), 20),
+        Ok(Change::Applied)
+    );
+    assert_eq!(reject(&ids[..1], request()), Reason::IdConflict);
+    assert!(fleet.inventory(&owner, 20).unwrap().is_empty());
+    assert_eq!(count(&Connection::open(path).unwrap()), 0);
+}
+
+#[test]
+fn concurrent_replay_creates_once_and_cannot_change_the_quote_or_grow_the_batch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = open(&db);
+    let id = Uuid::new_v4();
+    let barrier = std::sync::Barrier::new(2);
+    let attempt = || {
+        let connection = Database::open(&path).unwrap();
+        barrier.wait();
+        let batch = simulate(&connection)
+            .allocate(&owner, &[id], request(), 20)
+            .unwrap();
+        assert_eq!(batch.stopped, None);
+        batch.allocations[0].target.clone()
+    };
+    std::thread::scope(|s| {
+        let a = s.spawn(attempt);
+        let b = s.spawn(attempt);
+        assert_eq!(a.join().unwrap(), b.join().unwrap());
+    });
+    let fleet = simulate(&db);
+    let mut quote = request();
+    quote.duration_secs -= 1;
+    assert_eq!(
+        fleet.allocate(&owner, &[id], quote, 30).unwrap_err(),
+        Reason::IdConflict
+    );
+    assert_eq!(
+        fleet
+            .allocate(&owner, &[Uuid::new_v4(), id], request(), 30)
+            .unwrap_err(),
+        Reason::IdConflict
+    );
+    assert_eq!(fleet.inventory(&owner, 30).unwrap()[0].status, Active);
+    assert_eq!(db.run_activity(30).unwrap()[0].occupied, 1);
+    assert_eq!(count(&Connection::open(path).unwrap()), 1);
+}
+
+#[test]
+fn restart_before_create_needs_explicit_recovery_of_both_kinds_of_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = open(&db);
+    let ids = [1, 2].map(Uuid::from_u128);
+    let sql = Connection::open(&path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER interrupt BEFORE INSERT ON simulated_resources
+         BEGIN SELECT RAISE(ABORT,'interrupted'); END;
+         CREATE TRIGGER no_cancel BEFORE INSERT ON run_events WHEN NEW.event='\"Cancel\"'
+         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        simulate(&db)
+            .allocate(&owner, &ids, request(), 20)
+            .unwrap_err(),
+        Reason::Storage
+    );
+    drop(db);
+    sql.execute_batch("DROP TRIGGER interrupt; DROP TRIGGER no_cancel;")
+        .unwrap();
+    let db = Database::open(&path).unwrap();
+    let fleet = simulate(&db);
+    let items = fleet.inventory(&owner, 40).unwrap();
+    assert_eq!([items[0].status, items[1].status], [Creating, Reserved]);
+    assert_eq!(db.run_activity(40).unwrap()[0].cost.outstanding, 40);
+    let wrong = SimulatedFleet::new(&db, Kind::Boat, "other").unwrap();
+    assert_eq!(
+        wrong.reconcile(&owner, ids[0], 40),
+        Err(Reason::IdentityMismatch)
+    );
+    for id in ids {
+        assert_eq!(fleet.reconcile(&owner, id, 40).unwrap().status, Unused);
+    }
+    assert_eq!(db.run_activity(40).unwrap()[0].cost.committed(), 0);
+    assert_eq!(count(&sql), 0);
+}
