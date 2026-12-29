@@ -218,7 +218,7 @@ fn coordinator_keeps_overdue_and_shared_jobs_bound_until_scoped_release() {
         Reply::Blocked(Reason::IdentityMismatch)
     ));
     assert_eq!(core.outstanding_leases().unwrap().len(), 2);
-    assert!(core.run_activity().unwrap().is_empty());
+    assert!(db.run_activity(10).unwrap().is_empty());
     assert!(matches!(
         core.call(Call::LeaseRelease(owner(2))),
         Reply::Lease {

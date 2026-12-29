@@ -84,9 +84,6 @@ impl Coordinator {
     pub fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason> {
         self.store.outstanding_leases()
     }
-    pub fn run_activity(&self) -> Result<Vec<RunActivity>, Reason> {
-        self.store.run_activity(now())
-    }
     pub fn release_lease(&self, owner: LeaseOwner) -> Result<Lease, Reason> {
         self.store.release_lease(owner.scope(), now())
     }

@@ -22,8 +22,8 @@ fn outstanding_leases(core: Core<'_>) -> Result<Vec<Lease>, Reason> {
     core.outstanding_leases()
 }
 #[tauri::command]
-fn run_activity(core: Core<'_>) -> Result<Vec<RunActivity>, Reason> {
-    core.run_activity()
+fn run_activity(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<RunActivity>, Reason> {
+    db.run_activity(t3fleet_core::now())
 }
 #[tauri::command]
 fn release_lease(core: Core<'_>, owner: LeaseOwner) -> Result<(), Reason> {
@@ -181,8 +181,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_target(false)
                 .with_max_level(tracing::Level::INFO)
                 .init();
-            let db = Database::open_registry(&dir, &dir.with_file_name("dev.t3wake.desktop"))?;
-            let core = Coordinator::open(Arc::new(db), Arc::new(Cli))?;
+            let db = Arc::new(Database::open_registry(
+                &dir,
+                &dir.with_file_name("dev.t3wake.desktop"),
+            )?);
+            let core = Coordinator::open(db.clone(), Arc::new(Cli))?;
+            app.manage(db);
             app.manage(core.clone());
             let handle = app.handle().clone();
             let c = core.clone();

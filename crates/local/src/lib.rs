@@ -4,9 +4,7 @@ mod lease;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, sync::Mutex};
-use t3fleet_core::{
-    Call, Lease, LeaseRequest, LeaseScope, Reason, Reply, RunActivity, State, Store,
-};
+use t3fleet_core::{Call, Lease, LeaseRequest, LeaseScope, Reason, Reply, State, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub struct Database(Mutex<Connection>);
@@ -94,9 +92,6 @@ impl Store for Database {
     }
     fn release_lease(&self, scope: LeaseScope<'_>, now: u64) -> Result<Lease, Reason> {
         self.release_lease(scope, now)
-    }
-    fn run_activity(&self, now: u64) -> Result<Vec<RunActivity>, Reason> {
-        self.run_activity(now)
     }
     fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason> {
         self.outstanding_leases()
