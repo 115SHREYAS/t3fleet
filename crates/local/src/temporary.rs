@@ -165,7 +165,7 @@ pub struct Batch {
     pub stopped: Option<Reason>,
 }
 
-fn inventory(db: &Connection, run: &Run, now: u64) -> Result<Vec<Allocation>, Reason> {
+pub(super) fn inventory(db: &Connection, run: &Run, now: u64) -> Result<Vec<Allocation>, Reason> {
     use t3fleet_core::AllocationState;
     let activity = run.activity(now);
     let mut stmt = db

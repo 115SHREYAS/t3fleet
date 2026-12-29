@@ -66,7 +66,7 @@ impl Database {
         &self,
         change: impl FnOnce(&Connection) -> Result<T, Reason>,
     ) -> Result<T, Reason> {
-        let mut db = self.0.lock().map_err(storage)?;
+        let mut db = self.connection.lock().map_err(storage)?;
         // Serialize the lookup, registry check and write across independent connections.
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -82,6 +82,9 @@ impl Database {
             if let Some(lease) = lookup(db, request.job_id)? {
                 return lease.replay(&request);
             }
+            if crate::scheduler::lookup(db, request.job_id)?.is_some() {
+                return Err(Reason::IdConflict);
+            }
             let lease = Lease::acquire(request, &Self::load_registry(db)?, now)?;
             insert(db, &lease)?;
             Ok(lease)
@@ -89,7 +92,7 @@ impl Database {
     }
 
     pub fn inspect_lease(&self, scope: LeaseScope<'_>) -> Result<Lease, Reason> {
-        let db = self.0.lock().map_err(storage)?;
+        let db = self.connection.lock().map_err(storage)?;
         let lease = lookup(&db, scope.job_id)?.ok_or(Reason::InvalidInput)?;
         lease.check_scope(scope)?;
         Ok(lease)
@@ -102,6 +105,7 @@ impl Database {
             let was_released = lease.released_at.is_some();
             lease.release(scope, now)?;
             if !was_released {
+                crate::scheduler::check_finished(db, scope.job_id)?;
                 crate::source::check_release(db, scope.job_id)?;
                 let changed = db
                     .execute(
@@ -120,7 +124,7 @@ impl Database {
 
     /// All unreleased jobs, including overdue ones, oldest first.
     pub fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason> {
-        let db = self.0.lock().map_err(storage)?;
+        let db = self.connection.lock().map_err(storage)?;
         Self::outstanding(&db)
     }
 

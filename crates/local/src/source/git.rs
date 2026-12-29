@@ -8,7 +8,7 @@ fn invalid<T>(_: T) -> Reason {
     Reason::InvalidInput
 }
 
-pub(super) fn oid(pin: &str) -> Result<Oid, Reason> {
+pub(crate) fn oid(pin: &str) -> Result<Oid, Reason> {
     let id = Oid::from_str(pin).map_err(invalid)?;
     if id.to_string() != pin {
         return Err(Reason::InvalidInput);

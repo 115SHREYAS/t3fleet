@@ -132,6 +132,7 @@ impl SourceHost<'_> {
                 let pack = capture(&w, revision)?;
                 let digest: [u8; 32] = Sha256::digest(&*pack).into();
                 self.db.transaction(|db| {
+                    crate::scheduler::check_finished(db, job.job_id)?;
                     let changed = db
                         .execute(
                             "INSERT INTO source_exports(job_id, revision, digest) VALUES(?1, ?2, ?3)

@@ -249,6 +249,10 @@ impl Coordinator {
                 Ok(Reply::Cached(s))
             }),
             Call::Prepare(r) => self.request(r),
+            Call::Schedule(r) => self
+                .store
+                .schedule(r, now())
+                .map(|r| Reply::Scheduled(Box::new(r))),
             // The ledger checks the committed registry in the admission transaction.
             // Pausing wakes does not prevent work on an already available destination.
             Call::LeaseAcquire(r) => self.store.acquire_lease(r, now()).map(report),

@@ -1,6 +1,6 @@
 //! Host-only local source simulation. The trusted caller authorizes the project,
 //! repository, pin and private storage roots. No filesystem operation is on MCP.
-mod git;
+pub(super) mod git;
 mod output;
 pub use output::Output;
 pub(super) use output::{check_release, check_retirement};
@@ -57,7 +57,7 @@ pub struct Job {
 }
 
 impl Job {
-    fn request(&self, source: Source) -> LeaseRequest {
+    pub(super) fn request(&self, source: Source) -> LeaseRequest {
         let t = &self.target;
         LeaseRequest {
             job_id: self.job_id,
@@ -119,7 +119,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-fn lookup(db: &Connection, id: Uuid) -> Result<Option<Workspace>, Reason> {
+pub(super) fn lookup(db: &Connection, id: Uuid) -> Result<Option<Workspace>, Reason> {
     let json: Option<String> = db
         .query_row(
             "SELECT workspace FROM source_jobs WHERE job_id=?1",
@@ -291,15 +291,30 @@ impl<'a> SourceHost<'a> {
         lease.validate()?;
         self.db.transaction(|db| {
             self.destination(db, job, now)?;
-            if lease::lookup(db, job.job_id)?.is_some() {
-                return Err(Reason::IdConflict);
+            let existing = lease::lookup(db, job.job_id)?;
+            if let Some(p) = crate::scheduler::lookup(db, job.job_id)? {
+                let scheduled = existing.ok_or(Reason::IdConflict)?;
+                crate::scheduler::check_workspace(&p, &scheduled, &workspace)?;
+                if scheduled.status(now) != t3fleet_core::LeaseStatus::Active
+                    || now < scheduled.acquired_at
+                {
+                    return Err(Reason::Deadline);
+                }
+                if lookup(db, job.job_id)?.is_some() {
+                    return Err(Reason::IdConflict);
+                }
+            } else {
+                if existing.is_some() {
+                    return Err(Reason::IdConflict);
+                }
+                if Database::outstanding(db)?.iter().any(|l| {
+                    l.request.key == job.target.key
+                        || l.request.environment == job.target.environment
+                }) {
+                    return Err(Reason::InUse);
+                }
+                lease::insert(db, &lease)?;
             }
-            if Database::outstanding(db)?.iter().any(|l| {
-                l.request.key == job.target.key || l.request.environment == job.target.environment
-            }) {
-                return Err(Reason::InUse);
-            }
-            lease::insert(db, &lease)?;
             let changed = db
                 .execute(
                     "INSERT INTO source_jobs(job_id, operation, workspace) VALUES(?1, ?2, ?3)",

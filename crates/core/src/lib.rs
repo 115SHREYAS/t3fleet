@@ -2,10 +2,12 @@
 mod budget;
 mod coordinator;
 mod lease;
+mod scheduler;
 use async_trait::async_trait;
 pub use budget::*;
 pub use coordinator::*;
 pub use lease::*;
+pub use scheduler::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -222,6 +224,7 @@ pub enum Call {
     LeaseAcquire(LeaseRequest),
     LeaseStatus(LeaseOwner),
     LeaseRelease(LeaseOwner),
+    Schedule(ScheduleRequest),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -314,6 +317,9 @@ pub trait Store: Send + Sync + 'static {
     fn inspect_lease(&self, scope: LeaseScope<'_>) -> Result<Lease, Reason>;
     fn release_lease(&self, scope: LeaseScope<'_>, now: u64) -> Result<Lease, Reason>;
     fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason>;
+    fn schedule(&self, _request: ScheduleRequest, _now: u64) -> Result<ScheduleReply, Reason> {
+        Err(Reason::SetupRequired)
+    }
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "result", content = "data", rename_all = "snake_case")]
@@ -325,6 +331,7 @@ pub enum Reply {
         lease: Lease,
         status: LeaseStatus,
     },
+    Scheduled(Box<ScheduleReply>),
     Blocked(Reason),
     Recorded,
 }

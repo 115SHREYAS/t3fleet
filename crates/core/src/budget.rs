@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 pub use usage::*;
 use uuid::Uuid;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunOwner {
+    #[schemars(with = "String", extend("format" = "uuid"))]
     pub run_id: Uuid,
     pub origin: String,
     pub project: String,

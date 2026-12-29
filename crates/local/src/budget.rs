@@ -111,13 +111,13 @@ impl Database {
     }
 
     pub fn inspect_run(&self, owner: &RunOwner) -> Result<Run, Reason> {
-        let db = self.0.lock().map_err(storage)?;
+        let db = self.connection.lock().map_err(storage)?;
         scoped(&db, owner)
     }
 
     /// Local Activity view. A single SQLite read snapshot covers all runs.
     pub fn run_activity(&self, now: u64) -> Result<Vec<RunActivity>, Reason> {
-        let db = self.0.lock().map_err(storage)?;
+        let db = self.connection.lock().map_err(storage)?;
         let mut stmt = db
             .prepare("SELECT run_id FROM run_budgets ORDER BY opened_at DESC, run_id")
             .map_err(storage)?;
