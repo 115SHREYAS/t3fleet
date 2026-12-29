@@ -36,12 +36,29 @@ fn decode(row: &Row<'_>) -> Result<Lease, Reason> {
     Ok(lease)
 }
 
-fn lookup(db: &Connection, job_id: Uuid) -> Result<Option<Lease>, Reason> {
+pub(super) fn lookup(db: &Connection, job_id: Uuid) -> Result<Option<Lease>, Reason> {
     let mut stmt = db
         .prepare("SELECT job_id, request, acquired_at, released_at FROM job_leases WHERE job_id=?1")
         .map_err(storage)?;
     let mut rows = stmt.query([job_id.to_string()]).map_err(storage)?;
     rows.next().map_err(storage)?.map(decode).transpose()
+}
+
+pub(super) fn insert(db: &Connection, lease: &Lease) -> Result<(), Reason> {
+    let changed = db
+        .execute(
+            "INSERT INTO job_leases(job_id, request, acquired_at) VALUES(?1, ?2, ?3)",
+            params![
+                lease.request.job_id.to_string(),
+                serde_json::to_string(&lease.request).map_err(storage)?,
+                lease.acquired_at
+            ],
+        )
+        .map_err(storage)?;
+    if changed != 1 {
+        return Err(Reason::Storage);
+    }
+    Ok(())
 }
 
 impl Database {
@@ -66,19 +83,7 @@ impl Database {
                 return lease.replay(&request);
             }
             let lease = Lease::acquire(request, &Self::load_registry(db)?, now)?;
-            let changed = db
-                .execute(
-                    "INSERT INTO job_leases(job_id, request, acquired_at) VALUES(?1, ?2, ?3)",
-                    params![
-                        lease.request.job_id.to_string(),
-                        serde_json::to_string(&lease.request).map_err(storage)?,
-                        lease.acquired_at
-                    ],
-                )
-                .map_err(storage)?;
-            if changed != 1 {
-                return Err(Reason::Storage);
-            }
+            insert(db, &lease)?;
             Ok(lease)
         })
     }
@@ -97,6 +102,7 @@ impl Database {
             let was_released = lease.released_at.is_some();
             lease.release(scope, now)?;
             if !was_released {
+                crate::source::check_release(db, scope.job_id)?;
                 let changed = db
                     .execute(
                         "UPDATE job_leases SET released_at=?2

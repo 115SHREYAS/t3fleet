@@ -12,6 +12,8 @@ t3fleet-core.workspace = true
 rusqlite = {version="0.37",features=["bundled"]}
 thiserror.workspace = true
 tempfile = "3"
+git2 = { version = "0.20", default-features = false }
+sha2 = "0.11"
 [target.'cfg(windows)'.dependencies]
 windows-sys = {version="0.61",features=["Win32_Foundation","Win32_Security_Authorization","Win32_System_Pipes","Win32_System_Threading","Win32_System_Memory","Win32_Storage_FileSystem"]}
 [dev-dependencies]

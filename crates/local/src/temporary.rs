@@ -239,23 +239,33 @@ impl SimulatedFleet<'_> {
         duration_secs: u32,
         now: u64,
     ) -> Result<Target, Reason> {
-        self.db.transaction(|db| {
-            let run = scoped(db, owner)?;
-            let item = find(db, &run, id, now)?;
-            if item.status != Status::Active {
-                return Err(Reason::NotRunning);
-            }
-            if run.check_placement(id, duration_secs, now)? != &item.target.key {
-                return Err(Reason::IdentityMismatch);
-            }
-            let receipt = self
-                .inspect(db, &item.target)?
-                .ok_or(Reason::UnknownOutcome)?;
-            if receipt.retired_at.is_some() {
-                return Err(Reason::NotRunning);
-            }
-            Ok(item.target)
-        })
+        self.db
+            .transaction(|db| self.checked_destination(db, owner, id, duration_secs, now))
+    }
+
+    pub(super) fn checked_destination(
+        &self,
+        db: &Connection,
+        owner: &RunOwner,
+        id: Uuid,
+        duration_secs: u32,
+        now: u64,
+    ) -> Result<Target, Reason> {
+        let run = scoped(db, owner)?;
+        let item = find(db, &run, id, now)?;
+        if item.status != Status::Active {
+            return Err(Reason::NotRunning);
+        }
+        if run.check_placement(id, duration_secs, now)? != &item.target.key {
+            return Err(Reason::IdentityMismatch);
+        }
+        let receipt = self
+            .inspect(db, &item.target)?
+            .ok_or(Reason::UnknownOutcome)?;
+        if receipt.retired_at.is_some() {
+            return Err(Reason::NotRunning);
+        }
+        Ok(item.target)
     }
 
     /// Reserve all slots and their full quotes before the first create. Operations
