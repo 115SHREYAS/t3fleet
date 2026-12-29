@@ -173,7 +173,7 @@
     {:else}<p class="empty">No requests yet. Opening T3 Fleet never contacts a sandbox.</p>{/each}
   {/if}
 </main>
-<dialog bind:this={dialog} onclose={()=>{editor='';error='';message=''}}>
+<dialog bind:this={dialog} onclose={()=>{if(!dialog.open){editor='';error='';message=''}}}>
   <div class="row"><h2>{editor==='machine'?(adding?'Add machine':'Machine setup'):editor==='project'?'Map project':editor==='remove'?'Remove mapping?':editor==='release'?'Release this job lease?':'Settings'}</h2>
     <button aria-label="Close" onclick={()=>dialog.close()}><X size={18}/></button></div>
   {#if editor==='settings'}
