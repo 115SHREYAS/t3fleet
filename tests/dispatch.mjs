@@ -6,9 +6,10 @@ import {existsSync,writeFileSync} from 'node:fs'
 import {createInterface} from 'node:readline'
 import {setTimeout as delay} from 'node:timers/promises'
 import {dispatchOnce,releaseJob} from '../optional/dispatch.mjs'
+import {claimStore} from './claims.mjs'
 
 const options={enabled:true,wait:()=>delay(25)}
-const clients=[], tickets=new Map(), tasks=new Map(), recorded=new Map(), claims=new Set()
+const clients=[], tickets=new Map(), tasks=new Map(), claims=new Map()
 const reconciled=[], checked=[]
 async function connect(project,loseReply) {
   const child=spawn(process.argv[2],[],{stdio:['pipe','pipe','inherit']})
@@ -47,9 +48,7 @@ async function connect(project,loseReply) {
     project:async()=>({id:project,workspaceRoot:'/'+project}),
     agentAvailable:async()=>true,
     canDelegate:async(env,id)=>{checked.push(id);return env==='fixture' && id===project},
-    claim:async id=>{if(claims.has(id))return false;claims.add(id);return true},
-    releaseClaim:async id=>claims.delete(id),
-    record:async(id,taskId)=>recorded.set(id,taskId),
+    ...claimStore(claims),
     reconcile:async id=>{reconciled.push(id);return tasks.get(id)},
     delegate:async(id,destination)=>{
       assert.equal(id,owner.job_id)
@@ -75,8 +74,8 @@ try {
   assert.deepEqual(checked.sort(),['one','two'])
   assert.equal(tasks.size,2)
   assert.notEqual(results[0].taskId,results[1].taskId)
-  assert.equal(recorded.get(a.owner.job_id),results[0].taskId)
-  assert.equal(recorded.get(b.owner.job_id),results[1].taskId)
+  assert.equal(claims.get(a.owner.job_id).taskId,results[0].taskId)
+  assert.equal(claims.get(b.owner.job_id).taskId,results[1].taskId)
   assert.deepEqual(reconciled,[b.owner.job_id])
   assert.deepEqual(await run(b),results[1])
   assert.deepEqual(reconciled,[b.owner.job_id,b.owner.job_id])

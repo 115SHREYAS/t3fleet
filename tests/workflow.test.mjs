@@ -2,10 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {beforeDispatch,dispatchOnce} from '../optional/dispatch.mjs'
 import {evaluate} from '../optional/watchdog.mjs'
+import {claimStore} from './claims.mjs'
 const job={machine:'box',origin:'local',project:'one',intent:'dispatch',clientRequestId:'9d24ff3b-e0ab-46ff-9cce-c4a915d550ec',duration_secs:120}
-function fake(status) {
+function fake(status,rows) {
   let t=0
-  const claimed=new Set()
   const host={
     wakes:0,dispatches:0,
     list:async()=>({result:'cached',data:{
@@ -21,9 +21,8 @@ function fake(status) {
     agentAvailable:async()=>true,
     canDelegate:async()=>true,
     leaseAcquire:async request=>({result:'lease',data:{request,status:'active'}}),
-    claim:async id=>{if(claimed.has(id))return false;claimed.add(id);return true},
-    releaseClaim:async id=>claimed.delete(id),
-    record:async()=>{},reconcile:async()=>({taskId:'existing'}),
+    ...claimStore(rows),
+    reconcile:async()=>({taskId:'existing'}),
     delegate:async()=>({taskId:String(++host.dispatches)})
   }
   return {host,options:{enabled:true,clock:()=>t,wait:async ms=>{t+=ms}}}
@@ -92,7 +91,7 @@ test('unresolved submission keeps the lease and the original client request ID',
   for(let i=0;i<2;i++)assert.deepEqual(await dispatchOnce(job,host,options),{status:'unknown'})
   assert.equal(host.dispatches,1)
 })
-test('a failed preflight frees only the unsubmitted claim for a fresh access check',async()=>{
+test('a failed preflight permits a fresh access check',async()=>{
   const {host,options}=fake('reachable')
   let checks=0
   host.canDelegate=async()=>++checks>1
@@ -103,7 +102,7 @@ test('a failed preflight frees only the unsubmitted claim for a fresh access che
   assert.equal(checks,2)
   assert.equal(host.dispatches,1)
 })
-test('abort or Boat expiry during acquisition allows retry without reopening the lease',async()=>{
+test('abort or Boat expiry before submission allows retry without reopening the lease',async()=>{
   for(const cancel of [true,false]){
     const {host,options}=fake('reachable')
     const controller=new AbortController()
@@ -111,17 +110,75 @@ test('abort or Boat expiry during acquisition allows retry without reopening the
     const list=host.list, prepare=host.prepare
     host.list=async()=>{const r=await list();r.data.machines[0].machine.key.provider='boat';return r}
     host.prepare=async args=>{const r=await prepare(args);r.data.expires=180;return r}
-    host.leaseAcquire=async request=>{
+    const begin=host.beginSubmission
+    host.beginSubmission=async id=>{
       if(cancel)controller.abort()
       else await options.wait(1000)
-      return {result:'lease',data:{request,status:'active'}}
+      return begin(id)
     }
     host.leaseRelease=async()=>assert.fail('retry still possible')
     await assert.rejects(dispatchOnce({...job,runtime_secs:120},host,options),cancel?/AbortError/:/runtime_insufficient/)
     assert.equal(host.dispatches,0)
-    host.leaseAcquire=async request=>({result:'lease',data:{request,status:'active'}})
+    host.beginSubmission=begin
     host.prepare=async args=>{const r=await prepare(args);r.data.expires=300;return r}
     await dispatchOnce({...job,runtime_secs:120},host,{...options,signal:undefined})
     assert.equal(host.dispatches,1)
   }
+})
+
+test('interrupted preflight is resumable and only one caller can commit submission',async()=>{
+  const rows=new Map(), first=fake('reachable',rows), retry=fake('reachable',rows)
+  const reached=Promise.withResolvers(), resume=Promise.withResolvers()
+  first.host.canDelegate=async()=>{reached.resolve();return resume.promise}
+  const interrupted=dispatchOnce(job,first.host,first.options)
+  await reached.promise
+  assert.equal(rows.get(job.clientRequestId).phase,'preflight')
+  await dispatchOnce(job,retry.host,retry.options)
+  assert.equal(rows.get(job.clientRequestId).phase,'submitting')
+  resume.resolve(true)
+  await interrupted
+  assert.equal(first.host.dispatches,0)
+  assert.equal(retry.host.dispatches,1)
+})
+test('conflicting scope or destination never sees the original task',async()=>{
+  const {host,options}=fake('reachable')
+  await dispatchOnce(job,host,options)
+  host.reconcile=async()=>assert.fail('wrong job')
+  const list=host.list
+  for(const other of [{origin:'other'},{project:'other'},{machine:'other'},{}]){
+    host.list=async()=>{
+      const r=await list()
+      Object.assign(r.data.mappings[0],other)
+      r.data.machines[0].machine.name=other.machine??job.machine
+      if(!Object.keys(other).length)r.data.mappings[0].path='/new'
+      return r
+    }
+    await assert.rejects(dispatchOnce({...job,...other},host,options),/id_conflict/)
+  }
+})
+test('direct and reconciled refusals survive a failed scoped release',async()=>{
+  for(const lost of [false,true]){
+    const rows=new Map(), {host,options}=fake('reachable',rows)
+    host.delegate=async()=>{if(lost)throw Error('lost');return {submitted:false}}
+    host.reconcile=async()=>({submitted:false})
+    host.leaseRelease=async()=>({result:'blocked',data:'storage'})
+    await assert.rejects(dispatchOnce(job,host,options),/release_unconfirmed/)
+    const retry=fake('reachable',rows)
+    retry.host.reconcile=async()=>assert.fail('definitive refusal already recorded')
+    let released
+    retry.host.leaseRelease=async scope=>{released=scope;return {result:'lease',data:{status:'released'}}}
+    assert.deepEqual(await dispatchOnce(job,retry.host,retry.options),{submitted:false})
+    assert.deepEqual(released,{job_id:job.clientRequestId,origin:job.origin,project:job.project})
+    assert.equal(retry.host.dispatches,0)
+  }
+})
+test('an active replay cannot authorize a disabled machine',async()=>{
+  const {host,options}=fake('reachable')
+  const list=host.list
+  host.canDelegate=async()=>{
+    host.list=async()=>{const r=await list();r.data.machines[0].machine.enabled=false;return r}
+    return true
+  }
+  await assert.rejects(dispatchOnce(job,host,options),/mapping_changed|setup_required/)
+  assert.equal(host.dispatches,0)
 })
