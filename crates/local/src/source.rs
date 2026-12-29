@@ -37,7 +37,7 @@ pub fn snapshot_digest(files: &Snapshot) -> [u8; 32] {
 
 pub enum Input<'a> {
     Git(&'a str),
-    /// A T3-selected merge of the two exact writer outputs.
+    /// A T3-selected integration of the two exact writer outputs.
     Integration {
         base: &'a str,
         writers: [&'a Job; 2],
@@ -82,6 +82,7 @@ impl Job {
 pub struct Workspace {
     pub job: Job,
     pub directory: PathBuf,
+    /// Input provenance only. Recovery never reopens the input repository.
     pub repository: Option<PathBuf>,
     pub revision: String,
     pub snapshot_digest: Option<[u8; 32]>,
@@ -191,7 +192,6 @@ impl<'a> SourceHost<'a> {
         if w.job != *job
             || job.target.owner != *self.owner
             || w.directory.parent() != Some(&self.workspaces)
-            || w.repository != self.repository
             || w.artifact != self.artifact(job.job_id)
         {
             return Err(Reason::IdentityMismatch);
@@ -267,7 +267,11 @@ impl<'a> SourceHost<'a> {
         let workspace = Workspace {
             job: job.clone(),
             directory: dir.path().to_owned(),
-            repository: self.repository.clone(),
+            repository: if snapshot_digest.is_some() {
+                None
+            } else {
+                self.repository.clone()
+            },
             revision: id.to_string(),
             snapshot_digest,
             writers,

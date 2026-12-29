@@ -315,7 +315,8 @@ fn lost_export_receipt_recovers_without_the_writer_and_protects_retirement() {
     drop(sql);
     fs::remove_dir_all(&w.directory).unwrap();
     run.db = Database::open(&run.path).unwrap();
-    let host = run.host();
+    // The original Git repository is unavailable on the recovery host.
+    let host = SourceHost::new(&run.db, &run.owner, None, &run.work, &run.artifacts).unwrap();
     let (saved, pending) = host.recovery(job).unwrap();
     assert_eq!(saved, w);
     let pending = pending.unwrap();
@@ -533,4 +534,50 @@ fn merge_conflict_blocks_tester_even_if_a_resolution_commit_was_supplied() {
     );
     assert!(run.db.outstanding_leases().unwrap().is_empty());
     assert_eq!(fs::read_dir(&run.work).unwrap().count(), 0);
+}
+
+#[test]
+fn snapshot_writers_can_feed_a_separately_authorized_integration_repository() {
+    let run = Run::new();
+    let host = SourceHost::new(&run.db, &run.owner, None, &run.work, &run.artifacts).unwrap();
+    let files = Snapshot::from([("base".into(), b"snapshot".to_vec())]);
+    let mut base = String::new();
+    for (job, name) in run.jobs.iter().zip(["left", "right"]) {
+        let w = host
+            .prepare(
+                job,
+                Input::Snapshot {
+                    files: &files,
+                    digest: snapshot_digest(&files),
+                },
+                21,
+            )
+            .unwrap();
+        base = w.revision;
+        let head = commit(&Repository::open(w.directory).unwrap(), name, name);
+        host.export(job, &head).unwrap();
+    }
+    let selected = select(&run, false);
+    let tester = run.tester(&base, &selected).unwrap();
+    assert_eq!(
+        fs::read(tester.directory.join("base")).unwrap(),
+        b"snapshot"
+    );
+}
+
+#[test]
+fn one_unchanged_writer_permits_only_the_exact_fast_forward() {
+    let run = Run::new();
+    let host = run.host();
+    let [a, b, _] = &run.jobs;
+    host.prepare(a, Input::Git(&run.base), 21).unwrap();
+    host.export(a, &run.base).unwrap();
+    run.writer(1, "result", "changed");
+    let head = host.recovery(b).unwrap().1.unwrap().revision;
+    import(&run.origin, &host.read_output(b).unwrap());
+    assert_eq!(
+        run.tester(&run.base, &run.base),
+        Err(Reason::IdentityMismatch)
+    );
+    assert_eq!(run.tester(&run.base, &head).unwrap().revision, head);
 }

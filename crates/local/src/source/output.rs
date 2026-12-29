@@ -230,11 +230,14 @@ impl SourceHost<'_> {
         let right = import(b)?;
         let commit = selected.find_commit(id).map_err(storage)?;
         let parents = commit.parent_ids().collect::<Vec<_>>();
-        if parents != [left.id(), right.id()] && parents != [right.id(), left.id()] {
+        let base = git::oid(base)?;
+        let heads = [left.id(), right.id()];
+        let fast_forward = heads.contains(&id) && heads.iter().all(|&h| h == base || h == id);
+        if !fast_forward && parents != heads && parents != [right.id(), left.id()] {
             return Err(Reason::IdentityMismatch);
         }
         let ancestor = repo
-            .find_commit(git::oid(base)?)
+            .find_commit(base)
             .and_then(|c| c.tree())
             .map_err(storage)?;
         let mut merged = repo
