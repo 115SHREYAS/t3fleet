@@ -211,6 +211,10 @@ fn place(
 ) -> Result<Option<Lease>, Reason> {
     let run = budget::scoped(db, &p.owner)?;
     let req = &p.requirements;
+    if let Err(reason) = run.check_job(req.duration_secs, now) {
+        p.state = State::Queued(reason);
+        return Ok(None);
+    }
     let active = Database::outstanding(db)?;
     let mut reason = Reason::Capacity;
     for item in temporary::inventory(db, &run, now)? {
@@ -240,12 +244,7 @@ fn place(
         let target =
             match fleet.checked_destination(db, &p.owner, t.operation, req.duration_secs, now) {
                 Ok(target) => target,
-                Err(
-                    e @ (Reason::Deadline
-                    | Reason::BudgetReview
-                    | Reason::UnknownOutcome
-                    | Reason::NotRunning),
-                ) => {
+                Err(e @ (Reason::Deadline | Reason::UnknownOutcome | Reason::NotRunning)) => {
                     reason = e;
                     continue;
                 }

@@ -147,6 +147,13 @@ fn explicit_policy_lifetime_and_failed_writes_guard_the_whole_placement() {
         State::Queued(Reason::BudgetReview)
     );
     assert!(db.outstanding_leases().unwrap().is_empty());
+    let fleet = SimulatedFleet::new(&db, Kind::Boat, "test").unwrap();
+    let target = &fleet.inventory(&policy().owner, 60).unwrap()[0].target;
+    fleet.cleanup(target, true, 60).unwrap();
+    assert_eq!(
+        db.schedule(job(3), 91).unwrap().placement.state,
+        State::Queued(Reason::Deadline)
+    );
 }
 
 #[test]
@@ -184,12 +191,15 @@ fn one_slot_across_connections_and_restart_including_cancellation_and_replay() {
         db.schedule(job(winner), 12).unwrap().lease.as_ref(),
         Some(&lease)
     );
-    let mut changed = job(waiter);
-    let Action::Place { requirements } = &mut changed.action else {
+    let mut fresh = job(waiter);
+    let Action::Place { requirements } = &mut fresh.action else {
         unreachable!()
     };
     requirements.isolation = Isolation::Fresh;
-    assert_eq!(db.schedule(changed, 12).unwrap_err(), Reason::IdConflict);
+    assert_eq!(
+        db.schedule(fresh.clone(), 12).unwrap_err(),
+        Reason::IdConflict
+    );
     let _ = db.schedule(job(5), 12).unwrap();
     db.schedule(request(5, Action::Cancel), 12).unwrap();
     db.schedule(request(winner, Action::Unreachable), 12)
@@ -211,13 +221,9 @@ fn one_slot_across_connections_and_restart_including_cancellation_and_replay() {
             .released_at,
         Some(13)
     );
-    let mut fresh = job(6);
-    let Action::Place { requirements } = &mut fresh.action else {
-        unreachable!()
-    };
-    requirements.isolation = Isolation::Fresh;
+    fresh.job_id = Uuid::from_u128(6);
     assert_eq!(
-        db.schedule(fresh, 13).unwrap().placement.state,
+        db.schedule(fresh.clone(), 13).unwrap().placement.state,
         State::Queued(Reason::Capacity)
     );
     assert_eq!(
@@ -231,6 +237,10 @@ fn one_slot_across_connections_and_restart_including_cancellation_and_replay() {
             .cost
             .outstanding,
         10
+    );
+    assert_eq!(
+        db.schedule(fresh, 110).unwrap().placement.state,
+        State::Queued(Reason::BudgetReview)
     );
 }
 

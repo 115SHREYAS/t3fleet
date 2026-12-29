@@ -153,13 +153,18 @@ impl Run {
         Ok(())
     }
 
-    /// Check remaining time on an existing resource without charging a second
-    /// reservation. Later placement must check in the lease write transaction.
-    pub fn check_placement(&self, id: Uuid, duration: u32, now: u64) -> Result<&Key, Reason> {
+    /// Run-wide limits apply even when no destination is currently free.
+    pub fn check_job(&self, duration: u32, now: u64) -> Result<(), Reason> {
         if duration == 0 {
             return Err(Reason::InvalidInput);
         }
-        self.check(now, duration, None)?;
+        self.check(now, duration, None)
+    }
+
+    /// Check remaining time on an existing resource without charging a second
+    /// reservation. Placement must check in the lease write transaction.
+    pub fn check_placement(&self, id: Uuid, duration: u32, now: u64) -> Result<&Key, Reason> {
+        self.check_job(duration, now)?;
         let r = self.reservations.get(&id).ok_or(Reason::InvalidInput)?;
         let key = r
             .usage
