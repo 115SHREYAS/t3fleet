@@ -1,4 +1,5 @@
 //! Durable state and versioned local transport. No provider dependency.
+mod budget;
 mod lease;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,7 @@ impl Database {
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         lease::init(&tx)?;
+        budget::init(&tx)?;
         tx.commit()?;
         Ok(Self(Mutex::new(db)))
     }

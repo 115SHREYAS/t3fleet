@@ -1,7 +1,9 @@
 //! Portable machine policy. Only the initiating T3 agent can verify a destination.
+mod budget;
 mod coordinator;
 mod lease;
 use async_trait::async_trait;
+pub use budget::*;
 pub use coordinator::*;
 pub use lease::*;
 use schemars::JsonSchema;
@@ -152,6 +154,10 @@ pub enum Reason {
     InsufficientRuntime,
     Storage,
     Busy,
+    Capacity,
+    BudgetExceeded,
+    BudgetReview,
+    UnknownRate,
     InUse,
     Restarted,
     WrongVersion,
