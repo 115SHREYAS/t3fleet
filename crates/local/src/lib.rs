@@ -1,5 +1,6 @@
 //! Durable state and versioned local transport. No provider dependency.
-use rusqlite::{Connection, OptionalExtension};
+mod lease;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, sync::Mutex};
 use t3fleet_core::{Call, Reason, Reply, State, Store};
@@ -32,23 +33,23 @@ impl Database {
     }
 
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? {
-            0 => db.execute_batch(
-                "BEGIN IMMEDIATE;
-                CREATE TABLE registry(id INTEGER PRIMARY KEY CHECK(id=1), snapshot TEXT NOT NULL);
-                PRAGMA user_version=1; COMMIT;",
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? {
+            0 => tx.execute_batch(
+                "CREATE TABLE registry(id INTEGER PRIMARY KEY CHECK(id=1), snapshot TEXT NOT NULL);
+                PRAGMA user_version=1;",
             )?,
             1 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
+        lease::init(&tx)?;
+        tx.commit()?;
         Ok(Self(Mutex::new(db)))
     }
-}
-impl Store for Database {
-    fn load(&self) -> Result<State, Reason> {
-        let db = self.0.lock().map_err(|_| Reason::Storage)?;
+
+    fn load_registry(db: &Connection) -> Result<State, Reason> {
         let text: Option<String> = db
             .query_row("SELECT snapshot FROM registry WHERE id=1", [], |r| r.get(0))
             .optional()
@@ -57,6 +58,12 @@ impl Store for Database {
             None => Ok(State::defaults()),
             Some(text) => serde_json::from_str(&text).map_err(|_| Reason::Storage),
         }
+    }
+}
+impl Store for Database {
+    fn load(&self) -> Result<State, Reason> {
+        let db = self.0.lock().map_err(|_| Reason::Storage)?;
+        Self::load_registry(&db)
     }
     fn save(&self, s: &State) -> Result<(), Reason> {
         // Bounded registry and journal share a single atomic SQLite commit.
