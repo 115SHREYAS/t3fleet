@@ -1,6 +1,7 @@
 //! Durable state and versioned local transport. No provider dependency.
 mod budget;
 mod lease;
+pub mod temporary;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, sync::Mutex};
@@ -47,6 +48,7 @@ impl Database {
         }
         lease::init(&tx)?;
         budget::init(&tx)?;
+        temporary::init(&tx)?;
         tx.commit()?;
         Ok(Self(Mutex::new(db)))
     }
@@ -75,6 +77,7 @@ impl Store for Database {
             if old.mappings != s.mappings
                 || old.machines.iter().map(|e| &e.machine).ne(s.machines.iter().map(|e| &e.machine))
             {
+                temporary::check_registry(db, s)?;
                 for lease in Self::outstanding(db)? {
                     lease.request.check_reassignment(&old, s)?;
                 }
