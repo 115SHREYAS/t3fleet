@@ -5,7 +5,7 @@ import {evaluate} from '../optional/watchdog.mjs'
 import {claimStore} from './claims.mjs'
 const job={machine:'box',origin:'local',project:'one',intent:'dispatch',clientRequestId:'9d24ff3b-e0ab-46ff-9cce-c4a915d550ec',duration_secs:120}
 function fake(status,rows) {
-  let t=0
+  let t=0,lease
   const host={
     wakes:0,dispatches:0,
     list:async()=>({result:'cached',data:{
@@ -20,7 +20,8 @@ function fake(status,rows) {
     project:async()=>({id:'remote',workspaceRoot:'/src'}),
     agentAvailable:async()=>true,
     canDelegate:async()=>true,
-    leaseAcquire:async request=>({result:'lease',data:{request,status:'active'}}),
+    leaseAcquire:async request=>lease={result:'lease',data:{request,status:'active',acquired_at:0}},
+    leaseStatus:async()=>lease,
     ...claimStore(rows),
     reconcile:async()=>({taskId:'existing'}),
     delegate:async()=>({taskId:String(++host.dispatches)})
@@ -172,13 +173,24 @@ test('direct and reconciled refusals survive a failed scoped release',async()=>{
     assert.equal(retry.host.dispatches,0)
   }
 })
-test('an active replay cannot authorize a disabled machine',async()=>{
-  const {host,options}=fake('reachable')
-  const list=host.list
-  host.canDelegate=async()=>{
-    host.list=async()=>{const r=await list();r.data.machines[0].machine.enabled=false;return r}
-    return true
+test('the winner rechecks policy and the exact lease after persisting intent',async()=>{
+  for(const change of ['disabled','released','overdue','mismatch','delayed']){
+    const rows=new Map(), {host,options}=fake('reachable',rows)
+    const {list,leaseStatus,beginSubmission}=host
+    host.beginSubmission=async id=>{
+      const won=await beginSubmission(id)
+      if(change==='disabled'){
+        host.list=async()=>{const r=await list();r.data.machines[0].machine.enabled=false;return r}
+      } else {
+        const {data}=await leaseStatus()
+        if(change==='delayed')await options.wait(job.duration_secs*1000)
+        else if(change==='mismatch')data.request={...data.request,environment:'other'}
+        else data.status=change
+      }
+      return won
+    }
+    await assert.rejects(dispatchOnce(job,host,options),change==='disabled'?/mapping_changed/:/lease_unconfirmed/)
+    assert.equal(rows.get(job.clientRequestId).phase,'preflight')
+    assert.equal(host.dispatches,0)
   }
-  await assert.rejects(dispatchOnce(job,host,options),/mapping_changed|setup_required/)
-  assert.equal(host.dispatches,0)
 })

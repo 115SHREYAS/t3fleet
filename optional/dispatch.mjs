@@ -95,6 +95,11 @@ export async function releaseJob(job,host) {
   requireThat(reply?.result==='lease' && reply.data.status==='released','release_unconfirmed')
 }
 
+function requireActive(reply,request) {
+  requireThat(reply?.result==='lease' && reply.data.status==='active' &&
+    isDeepStrictEqual(reply.data.request,request),'lease_unconfirmed')
+}
+
 async function admit(job,host,options,first,request) {
   const destination=await preflight(job,host,options,first)
   if(job.revision)requireThat(host.enforcesCleanRevision===true,'revision_guard_required')
@@ -105,10 +110,7 @@ async function admit(job,host,options,first,request) {
   if(!reply || (reply.result==='blocked' && reply.data==='local_unavailable')){
     reply=await host.leaseStatus(owner(job))
   }
-  requireThat(reply?.result==='lease' && reply.data.status==='active' &&
-    isDeepStrictEqual(reply.data.request,request),'lease_unconfirmed')
-  // A replay returns the original lease even if the machine has since been disabled.
-  requireThat(isDeepStrictEqual(first,await mapped(job,host)),'mapping_changed')
+  requireActive(reply,request)
   return destination
 }
 
@@ -143,9 +145,15 @@ export async function dispatchOnce(job,host,options) {
   const {expires,...destination}=await admit(job,host,options,first,request)
   if(await host.beginSubmission(id)!==true)return finish(await host.reconcile(id))
   try {
+    // Policy and lease state can change while the host persists submission intent.
+    requireThat(isDeepStrictEqual(first,await mapped(job,host)),'mapping_changed')
+    const lease=await host.leaseStatus(owner(job))
+    requireActive(lease,request)
     options.signal?.throwIfAborted()
+    const seconds=(options.clock??Date.now)()/1000
+    requireThat(Number.isSafeInteger(lease.data.acquired_at) && seconds<lease.data.acquired_at+duration_secs,'lease_unconfirmed')
     if(machine.key.provider==='boat'){
-      requireThat(expires>=Math.ceil((options.clock??Date.now)()/1000)+job.runtime_secs+60,'runtime_insufficient')
+      requireThat(expires>=Math.ceil(seconds)+job.runtime_secs+60,'runtime_insufficient')
     }
   } catch(error) {
     // Only the winner can prove it has not called delegate yet.
