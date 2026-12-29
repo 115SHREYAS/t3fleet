@@ -4,7 +4,9 @@ use rmcp::{
     model::{CallToolResult, ServerCapabilities, ServerInfo},
     tool, tool_handler, tool_router,
 };
-use t3fleet_core::{Call, Filter, LeaseOwner, LeaseRequest, Reason, Reply, Request};
+use t3fleet_core::{
+    Call, Filter, LeaseOwner, LeaseRequest, Reason, Reply, Request, ScheduleRequest,
+};
 
 #[derive(Clone)]
 struct Bridge {
@@ -23,6 +25,16 @@ async fn forward(call: Call) -> Result<CallToolResult, rmcp::ErrorData> {
 }
 #[tool_router]
 impl Bridge {
+    #[tool(
+        description = "Local simulation only. Place a ready job or reconcile its submission by job UUID. T3 verifies access and source before begin_submission. Delegate only on dispatch_permit=true. Never infer refusal from a lost reply."
+    )]
+    async fn sandbox_schedule(
+        &self,
+        Parameters(request): Parameters<ScheduleRequest>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        forward(Call::Schedule(request)).await
+    }
+
     #[tool(
         description = "Read cached T3 Fleet mappings, machine setup and policy. Never contacts a sandbox."
     )]
@@ -80,11 +92,13 @@ impl ServerHandler for Bridge {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let server = Bridge {
-        tool_router: Bridge::tool_router(),
+    let mut tool_router = Bridge::tool_router();
+    if std::env::args_os().nth(1).as_deref() != Some("--simulate-scheduling".as_ref()) {
+        tool_router.remove_route("sandbox_schedule");
     }
-    .serve(rmcp::transport::stdio())
-    .await?;
+    let server = Bridge { tool_router }
+        .serve(rmcp::transport::stdio())
+        .await?;
     server.waiting().await?;
     Ok(())
 }

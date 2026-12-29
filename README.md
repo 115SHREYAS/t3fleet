@@ -49,7 +49,7 @@ let activity = run.activity(now);
 ```
 
 - The run clock starts at open. Reserve holds a slot and the full quoted lifetime, rounded up to started units. Issue checks the remaining run time again. Only a fresh, committed Issue permits an attempt. Cancel applies before issue. ConfirmUnused requires proof the attempt is over and created no liability. A timeout alone keeps the hold. If the provider confirms that an attempt ended without creating a resource but charges may apply, record `NoResource(Report::End { at })` and subsequent `NoResource(Report::Bill { … })` events against the same reservation.
-- Bind claims the exact provider, account and immutable resource ID for one allocation. Use `check_placement` for additional jobs within its lifetime. This is a read-only check. A future scheduler must repeat it in the transaction that assigns work.
+- Bind claims the exact provider, account and immutable resource ID for one allocation. Use `check_placement` for additional jobs within its lifetime. This is a read-only check. The simulated scheduler repeats it in the transaction that assigns work.
 - Observe records half-open billable or nonbillable provider intervals. Fleet rounds the union of billable seconds once per resource, at a fixed integer price in millionths of the named currency per started unit. Missing observations stay unknown. Supply a known upper-bound rate covering all charges or leave pricing unknown to block admission.
 - End frees capacity on confirmed termination. Bills are revisioned, nondecreasing cumulative totals for that resource in the same currency. Partial bills count toward the hold. A final total after End replaces the hold, even if runtime observations are incomplete. Estimates are independent. Unexpected partial prices and exceeded limits block admissions and call for review. No expiry stops a resource.
 
@@ -65,7 +65,7 @@ let inventory = fleet.inventory(&owner, now)?;
 
 - Supply one stable UUID per resource. Fleet reserves the whole batch before the first create. Check each allocation’s status even on retry. `batch.stopped` describes an interruption to this call. Replaying a request reads the current outcomes without creating again. Keep new UUIDs separate from retries.
 - After an interruption or storage error, reopen the same registry and inspect the run inventory. Call `fleet.reconcile(&owner, id, now)` for interrupted operations. This abandons unissued holds, checks issued attempts against the simulator and records observed runtime. Uncertain creations and retirements retain their cleanup obligations. Use the lifecycle API for these reservations, which are protected from direct ledger edits.
-- Only `Active` entries are placement candidates. `fleet.destination(&owner, id, duration_secs, now)` checks the remaining budget and returns the exact simulated key and environment. These stay separate from onboarded machines. A future scheduler must recheck inside its assignment transaction.
+- Only `Active` entries are placement candidates. `fleet.destination(&owner, id, duration_secs, now)` checks the remaining budget and returns the exact simulated key and environment. These stay separate from onboarded machines. The scheduler rechecks the exact receipt inside its assignment transaction.
 - Once work has ended, explicitly confirm `fleet.cleanup(&target, true, now)` against the original target. The simulator charges for the interval through confirmed retirement at the quoted rate. Reconcile a lost reply before retrying cleanup. Preserve the registry and settle open obligations before downgrading.
 
 ## Local source simulation
@@ -77,6 +77,38 @@ The [source tests](crates/local/tests/source.rs) use disposable Git repositories
 3. After work stops, commit the intended changes in a linear history from the prepared base. Export the exact clean HEAD with `host.export(&job, &head)`. Ignored build products stay outside the pack. A no-change job can export its base. Preserve each standalone Git pack and the registry together. Only release the lease after verified export. A missing or damaged pack also blocks confirmed simulator cleanup.
 4. After interruption, reopen the same registry and storage roots. The original source repository is optional for recovery. Inspect `host.recovery(&job)` for the workspace, base, artifact path and optional receipt. Without a receipt, preserve the original checkout and retry export after correcting the failure. With a pending receipt, retry the same revision. Fleet checks the pack against the recorded digest and imports it independently before marking it verified. It never replaces an existing pack.
 5. Import the verified packs from `host.read_output(&job)` into a disposable integration repository. T3 selects a two-parent merge commit in the authorized repository, or the exact writer head if the other head is the base or identical. Use `Input::Integration { base, writers: [&left, &right], revision }` on a distinct third allocation. Fleet checks both retained outputs and independently recomputes the merge tree before publishing the tester's checkout. Squash merges, conflicts and manual resolutions require new inputs.
+
+## Local scheduling and three-environment run
+
+Run the [end-to-end fixture](apps/mcp/tests/feature.rs) on Linux with stable Rust, Git and Python 3. It uses disposable directories, a private coordinator, real MCP processes and a simulated T3 client. It needs no provider CLI or credentials.
+
+```sh
+cargo test --locked -p t3fleet-mcp --test feature
+```
+
+The two writers start from the same commit and work concurrently. The fixture loses one submission reply, restarts the clients and coordinator, and reconciles by the original job UUID. It removes the writer checkouts, imports both retained packs and selects a merge commit. The independent tester gets a fresh third destination and runs the frontend against the backend. The test also cancels a queued job, handles an unreachable link, confirms each cleanup explicitly and checks the final bill and remaining holds.
+
+### Host and T3 responsibilities
+
+- Scheduling is disabled by default. A trusted Rust host opts in with `db.with_simulated_scheduler(SimulationPolicy { owner, provider, account, source })` before opening the coordinator, including on restart. The policy authorizes one run, origin, project, provider account and input type. Open the budget and allocate through `SimulatedFleet` as above. Only active, already budgeted simulated allocations qualify. The stock tray and headless host do not opt in.
+- Launch `t3fleet-mcp --simulate-scheduling` with that host's private socket directory in `T3FLEET_SOCKET_DIR` to expose `sandbox_schedule`. This flag alone grants no placement permission. The trusted host keeps allocation, source paths, exports and confirmed cleanup outside MCP. T3 owns prompts, dependency choices, access and login checks, client request IDs and task status.
+- Send only ready jobs. Use the same `owner` and `job_id` for every action. For example, replace these sample IDs and pin with the authorized values.
+
+```json
+{
+  "owner": {"run_id":"10000000-0000-4000-8000-000000000001","origin":"local","project":"feature"},
+  "job_id":"20000000-0000-4000-8000-000000000001",
+  "action":{"kind":"place","requirements":{
+    "provider":"boat","account":"test","duration_secs":120,"isolation":"fresh",
+    "pin":{"git":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  }}
+}
+```
+
+1. Retry `place` unchanged to reconsider a queued request. `status` only reads the persisted decision. Both isolation modes require an exclusive slot and a private checkout. `fresh` also excludes previously assigned resources. Use it for the independent tester. A copy policy takes a `snapshot` pin with the 32 digest bytes instead of `git`.
+2. A placed reply includes the reservation operation UUID and exact lease. Prepare the corresponding `Job` with the same pin and duration through `SourceHost`. Use `Input::Integration` for the T3-selected combined revision. Verify the clean checkout, exact destination, project, login and delegation permissions separately for each job.
+3. Change only `action` to `{"kind":"begin_submission"}`. Dispatch once, only on `dispatch_permit: true`, using the job UUID as T3's `clientRequestId`. A timeout or `submitting` record requires T3 reconciliation by that ID. Record `submitted` for confirmed acceptance or `refused` for definitive refusal. Without evidence, retain the lease and reservation for review. Fleet never reissues the permit.
+4. Use `cancel` before submission or `unreachable` for a failed link check. Neither cancels a T3 task. A queued cancellation has no lease. For every placed job, after T3 confirms the task ended or never started, export any prepared workspace (including an unchanged base), call `sandbox_lease_release`, then reconcile and explicitly clean up the exact target. Preserve the registry and artifacts until all work and charges are reconciled.
 
 ## Build
 
