@@ -22,7 +22,13 @@ Quit the earlier app from its tray menu before launching T3 Fleet. Closing its w
 
 On first launch, Fleet copies the previous registry into `dev.t3fleet.desktop/fleet.sqlite` under local app data. The copy includes machine settings, automatic wake permissions, mappings and outstanding requests. The earlier database stays in place. Changes made in either version after migration do not sync. Review the imported settings before connecting agents. Keep the old files until you have verified the new setup.
 
-Replace the previous MCP registration and skill with `t3fleet` as described above. For a headless host, stop the old coordinator, reuse its private state directory and set `T3FLEET_SOCKET_DIR` for Linux clients. Fleet reserves the earlier endpoint to prevent simultaneous coordination. The MCP tools remain `sandbox_list` and `sandbox_prepare`.
+Replace the previous MCP registration and skill with `t3fleet` as described above. For a headless host, stop the old coordinator, reuse its private state directory and set `T3FLEET_SOCKET_DIR` for Linux clients. Fleet reserves the earlier endpoint to prevent simultaneous coordination. The existing `sandbox_list` and `sandbox_prepare` contracts are unchanged.
+
+## Job leases
+
+After verifying T3 access for each job, record its exact target with `sandbox_lease_acquire` before delegation. Use the same UUID for the job and T3 client request, separate from any wake waiter. Check `sandbox_lease_status` and call `sandbox_lease_release` with that UUID, original origin and local project after confirming the task ended or never started. These IDs select a record within the local account. T3 remains responsible for authorization and task state.
+
+An outstanding lease protects the machine identity and project mapping from reassignment. A review deadline never stops a machine or releases a job. Pausing wakes still allows recording work on an available machine. Preserve the registry and reconcile uncertain submissions in T3 by client request ID before releasing or retrying.
 
 ## Build
 
@@ -45,10 +51,10 @@ npm test
 npm run build
 ```
 
-The bridge test uses two real MCP processes, an isolated home directory and a simulated provider. It requires no cloud credentials.
+The bridge test uses two real MCP processes, an isolated home directory, simulated T3 delegation and a simulated provider. It requires no cloud credentials.
 
 ## Optional integrations
 
-- [Dispatch module](optional/dispatch.mjs) provides opt-in pre-dispatch callbacks for a trusted host. The installed T3 tool surface has no confirmed pre-dispatch hook. No transparent interception or proxy is installed.
+- [Dispatch module](optional/dispatch.mjs) provides opt-in pre-dispatch callbacks for a trusted host. Supply a stable lowercase UUID as `clientRequestId`, a review interval in `duration_secs` (defaults to `runtime_secs`), a durable claim and per-job `canDelegate` check. Implement `releaseClaim` to drop only the caller’s unsubmitted claim on preflight failure. Retain any lease for an exact retry, or release it if the job is abandoned before submission. Bind `leaseAcquire`, `leaseStatus` and `leaseRelease` to the corresponding structured MCP replies. Only return `{submitted:false}` for definitive refusal. Reconcile ambiguous submissions by the original ID and call `releaseJob` on confirmed completion. The installed T3 tool surface has no confirmed pre-dispatch hook. No transparent interception or proxy is installed.
 - [Watchdog module](optional/watchdog.mjs) evaluates timestamped activity and timer observations, then requests review after an uninterrupted grace period. It has no power command or remote deployment.
 - `t3fleet --headless <private-absolute-directory>` starts a separate local coordinator for a dedicated authorized host. It requires its own sessions, T3 links and registry. On Windows it shares the per-user pipe namespace with the tray, so use one mode at a time. Linux uses a private mode-0700 directory and `T3FLEET_SOCKET_DIR` for its local bridge. No network listener is exposed. A first-run `bootstrap.json` may contain `machines` and `mappings` matching the Rust model. Only completed, explicitly automatic machines are accepted. Do not run two independent coordinators for the same physical machine.

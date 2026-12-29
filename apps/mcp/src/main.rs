@@ -4,7 +4,7 @@ use rmcp::{
     model::{CallToolResult, ServerCapabilities, ServerInfo},
     tool, tool_handler, tool_router,
 };
-use t3fleet_core::{Call, Filter, Reason, Reply, Request};
+use t3fleet_core::{Call, Filter, LeaseOwner, LeaseRequest, Reason, Reply, Request};
 
 #[derive(Clone)]
 struct Bridge {
@@ -40,6 +40,33 @@ impl Bridge {
         Parameters(request): Parameters<Request>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         forward(Call::Prepare(request)).await
+    }
+    #[tool(
+        description = "Record one explicit job after T3 access and target checks, before delegation. Supply the exact mapping, key and environment. Retry unchanged. A lease does not verify access or wake a machine."
+    )]
+    async fn sandbox_lease_acquire(
+        &self,
+        Parameters(request): Parameters<LeaseRequest>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        forward(Call::LeaseAcquire(request)).await
+    }
+    #[tool(
+        description = "Read a recorded job by its UUID, original origin and project. This is local lease status only, independent of T3 task state."
+    )]
+    async fn sandbox_lease_status(
+        &self,
+        Parameters(owner): Parameters<LeaseOwner>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        forward(Call::LeaseStatus(owner)).await
+    }
+    #[tool(
+        description = "Release only this job after confirming it ended or never started. Never release an uncertain submission. Does not cancel a task, detach a waiter or stop a machine."
+    )]
+    async fn sandbox_lease_release(
+        &self,
+        Parameters(owner): Parameters<LeaseOwner>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        forward(Call::LeaseRelease(owner)).await
     }
 }
 #[tool_handler]

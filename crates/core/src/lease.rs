@@ -1,17 +1,22 @@
 use crate::{Key, Mapping, Reason, State, valid_id};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// A deadline for review, never permission to stop a machine.
 pub const MAX_LEASE_SECS: u64 = 24 * 60 * 60;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LeaseRequest {
+    /// Stable UUID shared with this job's T3 clientRequestId, distinct from wake tickets.
+    #[schemars(with = "String", extend("format" = "uuid"))]
     pub job_id: Uuid,
     pub mapping: Mapping,
     pub key: Key,
     pub environment: String,
+    /// Review after this many seconds. Overdue leases remain outstanding.
+    #[schemars(range(min = 1, max = MAX_LEASE_SECS))]
     pub duration_secs: u64,
 }
 
@@ -25,9 +30,10 @@ pub struct LeaseScope<'a> {
 
 /// The originating T3 context must supply both IDs for a specific job.
 /// Matching them identifies the record, it does not authenticate a T3 caller.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LeaseOwner {
+    #[schemars(with = "String", extend("format" = "uuid"))]
     pub job_id: Uuid,
     pub origin: String,
     pub project: String,

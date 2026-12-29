@@ -6,6 +6,8 @@ import time
 import uuid
 import tempfile
 import select
+import shutil
+import sqlite3
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -67,6 +69,12 @@ esac
                 time.sleep(0.02)
             raise RuntimeError("headless startup failed")
         host = start()
+        if mode == "dispatch":
+            subprocess.run([shutil.which("node"), Path(__file__).with_name("dispatch.mjs").resolve(),
+                            binaries / "t3fleet-mcp"], cwd=tmp, env=env, check=True, timeout=20)
+            assert (home / "calls").read_text().splitlines().count("resume") == 1
+            print("dispatch: two jobs, one wake, lost reply reconciled, separate releases", flush=True)
+            return
         clients = [spawn(binaries / "t3fleet-mcp") for _ in maps]
         def rpc(p, method, params, notify=False):
             m = dict(jsonrpc="2.0", method=method, params=params)
@@ -87,7 +95,13 @@ esac
         for p in clients:
             rpc(p, "initialize", dict(protocolVersion="2025-06-18", capabilities={}, clientInfo={"name": "fixture", "version": "1"}))
             rpc(p, "notifications/initialized", {}, True)
-            assert sorted(x["name"] for x in rpc(p, "tools/list", {})["tools"]) == ["sandbox_list", "sandbox_prepare"]
+            tools = {x["name"]: x["inputSchema"] for x in rpc(p, "tools/list", {})["tools"]}
+            assert set(tools) == {"sandbox_list", "sandbox_prepare", "sandbox_lease_acquire",
+                                  "sandbox_lease_status", "sandbox_lease_release"}
+            assert set(tools["sandbox_lease_acquire"]["required"]) == {
+                "job_id", "mapping", "key", "environment", "duration_secs"}
+            for name in ("sandbox_lease_status", "sandbox_lease_release"):
+                assert set(tools[name]["required"]) == {"job_id", "origin", "project"}
         for n in range(20):
             assert tool(n%2, "sandbox_list", {})["result"] == "cached"
         assert not (home / "calls").exists()
@@ -115,9 +129,13 @@ esac
             calls = home / "calls"
             return calls.read_text().splitlines().count("resume") if calls.exists() else 0
 
-        def restart():
+        def restart(paused=False):
             host.terminate()
             host.wait(timeout=3)
+            if paused:
+                # Model a persisted desktop pause, with the coordinator stopped.
+                with sqlite3.connect(home / "fleet.sqlite") as db:
+                    db.execute("UPDATE registry SET snapshot=json_set(snapshot,'$.paused',json('true'))")
             # A terminated Unix listener leaves a socket. Remove only this fixture's
             # socket after the process has exited, preserving the original journal.
             (home / "fleet.sock").unlink(missing_ok=True)
@@ -143,6 +161,27 @@ esac
         if mode == "share":
             assert len({t["id"] for t in tickets}) == 2 and all(t["shared"] for t in tickets)
             assert poll(0)["operation"] == poll(1)["operation"]
+            before = (home / "calls").read_text()
+            owner = dict(job_id=str(uuid.uuid4()), origin="here", project="one")
+            request = dict(job_id=owner["job_id"], mapping=maps[0], key=machine["key"],
+                           environment=machine["environment"], duration_secs=100)
+            def acquire(args):
+                return tool(0, "sandbox_lease_acquire", args)
+
+            assert acquire(dict(request, environment="stale")) == dict(result="blocked", data="identity_mismatch")
+            lease = acquire(request)
+            assert lease["data"]["status"] == "active"
+            poll(0, "cancel")
+            restart(paused=True)
+            cached = tool(1, "sandbox_list", {})
+            assert cached["data"]["paused"] and owner["job_id"] not in json.dumps(cached)
+            assert tool(0, "sandbox_lease_status", owner) == lease
+            assert acquire(request) == lease
+            released = tool(0, "sandbox_lease_release", owner)
+            assert released["data"]["status"] == "released"
+            assert acquire(request) == released
+            assert acquire(dict(request, job_id=str(uuid.uuid4())))["data"]["status"] == "active"
+            assert (home / "calls").read_text() == before
         if mode == "lost":
             restart()
         if mode in ("crash", "lost"):
@@ -157,5 +196,5 @@ esac
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Run without -O to enable assertions")
-    for scenario in ("share", "cancel", "both", "budget", "lost", "crash"):
+    for scenario in ("dispatch", "share", "cancel", "both", "budget", "lost", "crash"):
         check(scenario, Path(sys.argv[1]).resolve())
