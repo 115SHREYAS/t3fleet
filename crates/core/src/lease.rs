@@ -1,0 +1,253 @@
+use crate::{Key, Mapping, Reason, State, valid_id};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// A deadline for review, never permission to stop a machine.
+pub const MAX_LEASE_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseRequest {
+    pub job_id: Uuid,
+    pub mapping: Mapping,
+    pub key: Key,
+    pub environment: String,
+    pub duration_secs: u64,
+}
+
+/// Inspection and release use the original owner, even after a remap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseScope<'a> {
+    pub job_id: Uuid,
+    pub origin: &'a str,
+    pub project: &'a str,
+}
+
+impl LeaseRequest {
+    pub fn scope(&self) -> LeaseScope<'_> {
+        LeaseScope {
+            job_id: self.job_id,
+            origin: &self.mapping.origin,
+            project: &self.mapping.project,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseStatus {
+    Active,
+    Overdue,
+    Released,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub request: LeaseRequest,
+    pub acquired_at: u64,
+    pub released_at: Option<u64>,
+}
+
+impl Lease {
+    /// Admit a new job against the current registry. Times are Unix seconds.
+    pub fn acquire(request: LeaseRequest, state: &State, now: u64) -> Result<Self, Reason> {
+        let lease = Self {
+            request,
+            acquired_at: now,
+            released_at: None,
+        };
+        lease.validate()?;
+        if state.paused {
+            return Err(Reason::Paused);
+        }
+        let request = &lease.request;
+        let machine = &state.entry(&request.mapping.machine)?.machine;
+        if !machine.ready() {
+            return Err(Reason::SetupRequired);
+        }
+        if machine.key != request.key || machine.environment != request.environment {
+            return Err(Reason::IdentityMismatch);
+        }
+        if !state.mappings.contains(&request.mapping) {
+            return Err(Reason::Unmapped);
+        }
+        Ok(lease)
+    }
+
+    /// Also validate records restored without consulting today's registry.
+    pub fn validate(&self) -> Result<(), Reason> {
+        let r = &self.request;
+        if r.job_id.is_nil()
+            || !r.mapping.valid()
+            || !valid_id(&r.key.account)
+            || !valid_id(&r.key.resource)
+            || !valid_id(&r.environment)
+            || !(1..=MAX_LEASE_SECS).contains(&r.duration_secs)
+            || self.acquired_at.checked_add(r.duration_secs).is_none()
+            || self.released_at.is_some_and(|at| at < self.acquired_at)
+        {
+            return Err(Reason::InvalidInput);
+        }
+        Ok(())
+    }
+
+    /// Resolve a retry before checking current admission policy or mappings.
+    pub fn replay(self, request: &LeaseRequest) -> Result<Self, Reason> {
+        if self.request != *request {
+            return Err(Reason::IdConflict);
+        }
+        Ok(self)
+    }
+
+    pub fn check_scope(&self, scope: LeaseScope<'_>) -> Result<(), Reason> {
+        if self.request.scope() != scope {
+            return Err(Reason::IdentityMismatch);
+        }
+        Ok(())
+    }
+
+    pub fn status(&self, now: u64) -> LeaseStatus {
+        if self.released_at.is_some() {
+            LeaseStatus::Released
+        } else if now.saturating_sub(self.acquired_at) >= self.request.duration_secs {
+            LeaseStatus::Overdue
+        } else {
+            LeaseStatus::Active
+        }
+    }
+
+    pub fn release(&mut self, scope: LeaseScope<'_>, now: u64) -> Result<(), Reason> {
+        self.check_scope(scope)?;
+        if self.released_at.is_none() {
+            if now < self.acquired_at {
+                return Err(Reason::InvalidInput);
+            }
+            self.released_at = Some(now);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Kind, Source};
+
+    fn fixture() -> (State, LeaseRequest) {
+        let mut state = State::defaults();
+        let m = &mut state.machines[0].machine;
+        m.key.account = "owner".into();
+        m.key.resource = "box1".into();
+        m.environment = "env1".into();
+        m.enabled = true;
+        m.service = true;
+        m.linked = true;
+        m.login = true;
+        m.stable = true;
+        m.cli = "fixture".into();
+        let request = LeaseRequest {
+            job_id: Uuid::from_u128(1),
+            mapping: Mapping {
+                machine: m.name.clone(),
+                origin: "local".into(),
+                project: "project".into(),
+                remote: "remote".into(),
+                path: "/workspace".into(),
+                source: Source::Git,
+            },
+            key: m.key.clone(),
+            environment: m.environment.clone(),
+            duration_secs: 60,
+        };
+        state.mappings.push(request.mapping.clone());
+        (state, request)
+    }
+
+    #[test]
+    fn rejects_invalid_identities_and_unbounded_times() {
+        let (state, mut request) = fixture();
+        let invalid: &[fn(&mut LeaseRequest)] = &[
+            |r| r.job_id = Uuid::nil(),
+            |r| r.mapping.machine.clear(),
+            |r| r.mapping.origin = "other/origin".into(),
+            |r| r.mapping.project.clear(),
+            |r| r.mapping.remote = "x".repeat(129),
+            |r| r.mapping.path = "/src/../other".into(),
+            |r| r.key.account.clear(),
+            |r| r.key.resource = "two words".into(),
+            |r| r.environment.clear(),
+            |r| r.duration_secs = 0,
+            |r| r.duration_secs = MAX_LEASE_SECS + 1,
+        ];
+        for change in invalid {
+            let mut bad = request.clone();
+            change(&mut bad);
+            assert_eq!(Lease::acquire(bad, &state, 10), Err(Reason::InvalidInput));
+        }
+        request.duration_secs = MAX_LEASE_SECS;
+        assert!(Lease::acquire(request.clone(), &state, 0).is_ok());
+        assert_eq!(
+            Lease::acquire(request, &state, u64::MAX),
+            Err(Reason::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn binds_the_entire_request_on_admission_and_replay() {
+        let (state, request) = fixture();
+        let lease = Lease::acquire(request.clone(), &state, 10).unwrap();
+        let changes: &[fn(&mut LeaseRequest)] = &[
+            |r| r.mapping.machine = "boat".into(),
+            |r| r.mapping.origin = "elsewhere".into(),
+            |r| r.mapping.project = "another".into(),
+            |r| r.mapping.remote = "remote2".into(),
+            |r| r.mapping.path = "/other".into(),
+            |r| r.mapping.source = Source::Copy,
+            |r| r.key.provider = Kind::Boat,
+            |r| r.key.account = "someone".into(),
+            |r| r.key.resource = "box2".into(),
+            |r| r.environment = "env2".into(),
+        ];
+        for change in changes {
+            let mut other = request.clone();
+            change(&mut other);
+            assert!(Lease::acquire(other.clone(), &state, 10).is_err());
+            assert_eq!(lease.clone().replay(&other), Err(Reason::IdConflict));
+        }
+        let mut longer = request;
+        longer.duration_secs += 1;
+        assert_eq!(lease.replay(&longer), Err(Reason::IdConflict));
+    }
+
+    #[test]
+    fn only_the_original_scope_can_release_an_overdue_job() {
+        let (state, request) = fixture();
+        let scope = request.scope();
+        let mut lease = Lease::acquire(request.clone(), &state, 10).unwrap();
+        assert_eq!(lease.status(69), LeaseStatus::Active);
+        assert_eq!(lease.status(70), LeaseStatus::Overdue);
+        assert_eq!(lease.clone().replay(&request), Ok(lease.clone()));
+        for wrong in [
+            LeaseScope {
+                job_id: Uuid::from_u128(2),
+                ..scope
+            },
+            LeaseScope {
+                origin: "other",
+                ..scope
+            },
+            LeaseScope {
+                project: "other",
+                ..scope
+            },
+        ] {
+            assert_eq!(lease.release(wrong, 80), Err(Reason::IdentityMismatch));
+        }
+        assert_eq!(lease.release(scope, 9), Err(Reason::InvalidInput));
+        assert_eq!(lease.status(100), LeaseStatus::Overdue);
+        lease.release(scope, 100).unwrap();
+        lease.release(scope, 200).unwrap();
+        assert_eq!(lease.released_at, Some(100));
+        assert_eq!(lease.status(200), LeaseStatus::Released);
+        assert_eq!(lease.clone().replay(&request), Ok(lease));
+    }
+}

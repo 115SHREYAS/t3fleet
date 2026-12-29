@@ -1,7 +1,9 @@
 //! Portable machine policy. Only the initiating T3 agent can verify a destination.
 mod coordinator;
+mod lease;
 use async_trait::async_trait;
 pub use coordinator::*;
+pub use lease::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
