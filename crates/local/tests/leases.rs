@@ -131,7 +131,6 @@ fn only_new_jobs_need_a_current_enabled_mapping() {
     assert_eq!(db.acquire_lease(next.clone(), 11), Err(Reason::Unmapped));
     next.mapping = replacement;
     core.pause(true).unwrap();
-    assert_eq!(db.acquire_lease(next.clone(), 11), Err(Reason::Paused));
 
     let retargeted = LeaseRequest {
         job_id: first.job_id,
@@ -154,7 +153,7 @@ fn only_new_jobs_need_a_current_enabled_mapping() {
     assert_eq!(released.request, first);
     assert_eq!(db.release_lease(first.scope(), 23), Ok(released));
     assert_eq!(db.release_lease(wrong, 24), Err(Reason::IdentityMismatch));
-    core.pause(false).unwrap();
+    // Pausing wakes must still allow recording jobs on an available machine.
     assert_eq!(db.acquire_lease(next.clone(), 25).unwrap().request, next);
 }
 

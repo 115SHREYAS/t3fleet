@@ -56,9 +56,6 @@ impl Lease {
             released_at: None,
         };
         lease.validate()?;
-        if state.paused {
-            return Err(Reason::Paused);
-        }
         let request = &lease.request;
         let machine = &state.entry(&request.mapping.machine)?.machine;
         if !machine.ready() {
