@@ -1,7 +1,7 @@
 use super::*;
 use serde::Serializer;
 
-/// Evidence for exactly one bound provider resource. Intervals are half-open.
+/// Evidence for one allocation attempt or its bound resource. Intervals are half-open.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Report {
     Interval {

@@ -68,6 +68,9 @@ pub enum BudgetEvent {
         key: Key,
         report: Report,
     },
+    /// A provider-confirmed End without a resource, then any Bills for
+    /// that failed attempt. Unlike ConfirmUnused this preserves the hold.
+    NoResource(Report),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,7 +223,9 @@ impl Run {
         match event {
             Issue if r.issued_at.is_some() => return Ok(Change::Replay),
             Cancel if r.issued_at.is_some() => return Err(Reason::IdConflict),
-            ConfirmUnused if r.issued_at.is_none() || r.usage.key.is_some() => {
+            ConfirmUnused
+                if r.issued_at.is_none() || r.usage.key.is_some() || r.usage.ended_at.is_some() =>
+            {
                 return Err(Reason::IdConflict);
             }
             ConfirmUnused | Cancel if r.unused => return Ok(Change::Replay),
@@ -240,6 +245,7 @@ impl Run {
                     return Err(Reason::IdentityMismatch);
                 }
                 if r.usage.key.is_some()
+                    || r.usage.ended_at.is_some()
                     || self
                         .reservations
                         .values()
@@ -249,13 +255,18 @@ impl Run {
                 }
                 self.reservations.get_mut(&id).unwrap().usage.key = Some(key);
             }
-            Observe { key, report } => {
-                if r.usage.key.as_ref() != Some(&key) {
-                    return Err(Reason::IdentityMismatch);
-                }
+            Observe { ref key, .. } if r.usage.key.as_ref() != Some(key) => {
+                return Err(Reason::IdentityMismatch);
+            }
+            NoResource(_) if r.unused || r.usage.key.is_some() => return Err(Reason::IdConflict),
+            NoResource(Report::Interval { .. }) => return Err(Reason::InvalidInput),
+            NoResource(Report::Bill { .. }) if r.usage.ended_at.is_none() => {
+                return Err(Reason::IdConflict);
+            }
+            Observe { report, .. } | NoResource(report) => {
                 let r = self.reservations.get_mut(&id).unwrap();
                 return r.usage.record(
-                    r.issued_at.unwrap(),
+                    r.issued_at.ok_or(Reason::InvalidInput)?,
                     now,
                     r.request.rate.as_ref().unwrap(),
                     report,

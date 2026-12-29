@@ -426,3 +426,34 @@ fn partial_prices_use_billable_time_at_receipt_in_either_delivery_order() {
         assert!(activity.reservations[0].unknown_liability);
     }
 }
+
+#[test]
+fn failed_attempt_without_a_resource_frees_only_capacity_until_settled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let owner = budget().owner;
+    let id = Uuid::from_u128(1);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.open_run(budget(), 10), Ok(Applied));
+    let event = |event| db.record_run(&owner, id, event, 20);
+    let end = NoResource(Report::End { at: 20 });
+    assert_eq!(event(Reserve(request(120))), Ok(Applied));
+    assert!(event(end.clone()).is_err());
+    assert_eq!(event(Issue), Ok(Applied));
+    assert!(event(NoResource(bill(1, 5, true))).is_err());
+    assert_eq!(event(end.clone()), Ok(Applied));
+    assert_eq!(event(end), Ok(Replay));
+    assert!(event(ConfirmUnused).is_err());
+    assert!(event(Bind(key("late"))).is_err());
+    assert_eq!(event(NoResource(bill(1, 5, false))), Ok(Applied));
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let run = db.run_activity(30).unwrap().pop().unwrap();
+    assert_eq!(run.occupied, 0);
+    assert_eq!(run.cost.confirmed, 5);
+    assert_eq!(run.cost.outstanding, 15);
+    let settle = || db.record_run(&owner, id, NoResource(bill(2, 7, true)), 31);
+    assert_eq!(settle(), Ok(Applied));
+    assert_eq!(settle(), Ok(Replay));
+    assert_eq!(db.run_activity(32).unwrap()[0].cost.committed(), 7);
+}
