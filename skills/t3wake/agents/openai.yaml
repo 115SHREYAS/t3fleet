@@ -1,0 +1,4 @@
+interface:
+  display_name: "T3 Wake"
+  short_description: "Prepare mapped T3 sandboxes for confirmed remote work"
+  default_prompt: "Use $t3wake to check the requested remote destination and prepare it only for actual work."
