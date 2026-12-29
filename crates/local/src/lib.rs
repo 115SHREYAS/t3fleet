@@ -3,7 +3,7 @@ mod lease;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, sync::Mutex};
-use t3fleet_core::{Call, Reason, Reply, State, Store};
+use t3fleet_core::{Call, Lease, LeaseRequest, LeaseScope, Reason, Reply, State, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub struct Database(Mutex<Connection>);
@@ -68,9 +68,31 @@ impl Store for Database {
     fn save(&self, s: &State) -> Result<(), Reason> {
         // Bounded registry and journal share a single atomic SQLite commit.
         let data = serde_json::to_string(s).map_err(|_| Reason::Storage)?;
-        let db = self.0.lock().map_err(|_| Reason::Storage)?;
-        db.execute("INSERT INTO registry VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot",[data]).map_err(|_|Reason::Storage)?;
-        Ok(())
+        self.transaction(|db| {
+            let old = Self::load_registry(db)?;
+            if old.mappings != s.mappings
+                || old.machines.iter().map(|e| &e.machine).ne(s.machines.iter().map(|e| &e.machine))
+            {
+                for lease in Self::outstanding(db)? {
+                    lease.request.check_reassignment(&old, s)?;
+                }
+            }
+            db.execute("INSERT INTO registry VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot",[data]).map_err(|_|Reason::Storage)?;
+            Ok(())
+        })
+    }
+
+    fn acquire_lease(&self, request: LeaseRequest, now: u64) -> Result<Lease, Reason> {
+        self.acquire_lease(request, now)
+    }
+    fn inspect_lease(&self, scope: LeaseScope<'_>) -> Result<Lease, Reason> {
+        self.inspect_lease(scope)
+    }
+    fn release_lease(&self, scope: LeaseScope<'_>, now: u64) -> Result<Lease, Reason> {
+        self.release_lease(scope, now)
+    }
+    fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason> {
+        self.outstanding_leases()
     }
 }
 

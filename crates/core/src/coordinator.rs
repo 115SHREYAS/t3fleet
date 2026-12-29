@@ -80,6 +80,13 @@ impl Coordinator {
     pub fn snapshot(&self) -> Result<State, Reason> {
         Ok(self.state.lock().map_err(|_| Reason::Storage)?.clone())
     }
+    /// Desktop recovery only. Passive listings never load the ledger.
+    pub fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason> {
+        self.store.outstanding_leases()
+    }
+    pub fn release_lease(&self, owner: LeaseOwner) -> Result<Lease, Reason> {
+        self.store.release_lease(owner.scope(), now())
+    }
     pub fn pause(&self, paused: bool) -> Result<(), Reason> {
         self.commit(|s| {
             s.paused = paused;
@@ -218,6 +225,10 @@ impl Coordinator {
     }
 
     pub fn call(self: &Arc<Self>, call: Call) -> Reply {
+        let report = |lease: Lease| Reply::Lease {
+            status: lease.status(now()),
+            lease,
+        };
         let result = match call {
             Call::List(f) => self.snapshot().and_then(|mut s| {
                 if f.project
@@ -238,6 +249,11 @@ impl Coordinator {
                 Ok(Reply::Cached(s))
             }),
             Call::Prepare(r) => self.request(r),
+            // The ledger checks the committed registry in the admission transaction.
+            // Pausing wakes does not prevent work on an already available destination.
+            Call::LeaseAcquire(r) => self.store.acquire_lease(r, now()).map(report),
+            Call::LeaseStatus(owner) => self.store.inspect_lease(owner.scope()).map(report),
+            Call::LeaseRelease(owner) => self.release_lease(owner).map(report),
         };
         result.unwrap_or_else(Reply::Blocked)
     }

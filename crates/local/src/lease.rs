@@ -45,23 +45,23 @@ fn lookup(db: &Connection, job_id: Uuid) -> Result<Option<Lease>, Reason> {
 }
 
 impl Database {
-    fn lease_transaction(
+    pub(super) fn transaction<T>(
         &self,
-        change: impl FnOnce(&Connection) -> Result<Lease, Reason>,
-    ) -> Result<Lease, Reason> {
+        change: impl FnOnce(&Connection) -> Result<T, Reason>,
+    ) -> Result<T, Reason> {
         let mut db = self.0.lock().map_err(storage)?;
         // Serialize the lookup, registry check and write across independent connections.
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let lease = change(&tx)?;
+        let result = change(&tx)?;
         tx.commit().map_err(storage)?;
-        Ok(lease)
+        Ok(result)
     }
 
     /// Exact retries return the stored lease, even if it has since been released.
     pub fn acquire_lease(&self, request: LeaseRequest, now: u64) -> Result<Lease, Reason> {
-        self.lease_transaction(|db| {
+        self.transaction(|db| {
             if let Some(lease) = lookup(db, request.job_id)? {
                 return lease.replay(&request);
             }
@@ -92,7 +92,7 @@ impl Database {
 
     /// Never resolve the current machine or mapping when releasing a recorded job.
     pub fn release_lease(&self, scope: LeaseScope<'_>, now: u64) -> Result<Lease, Reason> {
-        self.lease_transaction(|db| {
+        self.transaction(|db| {
             let mut lease = lookup(db, scope.job_id)?.ok_or(Reason::InvalidInput)?;
             let was_released = lease.released_at.is_some();
             lease.release(scope, now)?;
@@ -115,6 +115,10 @@ impl Database {
     /// All unreleased jobs, including overdue ones, oldest first.
     pub fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason> {
         let db = self.0.lock().map_err(storage)?;
+        Self::outstanding(&db)
+    }
+
+    pub(super) fn outstanding(db: &Connection) -> Result<Vec<Lease>, Reason> {
         let mut stmt = db
             .prepare(
                 "SELECT job_id, request, acquired_at, released_at FROM job_leases

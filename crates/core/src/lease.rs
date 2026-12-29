@@ -23,7 +23,51 @@ pub struct LeaseScope<'a> {
     pub project: &'a str,
 }
 
+/// The originating T3 context must supply both IDs for a specific job.
+/// Matching them identifies the record, it does not authenticate a T3 caller.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseOwner {
+    pub job_id: Uuid,
+    pub origin: String,
+    pub project: String,
+}
+
+impl LeaseOwner {
+    pub fn scope(&self) -> LeaseScope<'_> {
+        LeaseScope {
+            job_id: self.job_id,
+            origin: &self.origin,
+            project: &self.project,
+        }
+    }
+}
+
 impl LeaseRequest {
+    /// Protect only the recorded target. Allow policy edits, unrelated mappings and
+    /// recovery of older registries in which a leased target was already remapped.
+    pub fn check_reassignment(&self, old: &State, next: &State) -> Result<(), Reason> {
+        let bound = |state: &State| {
+            state.entry(&self.mapping.machine).is_ok_and(|e| {
+                e.machine.key == self.key && e.machine.environment == self.environment
+            })
+        };
+        if (bound(old) && !bound(next))
+            || (old.mappings.contains(&self.mapping) && !next.mappings.contains(&self.mapping))
+            || next.machines.iter().any(|e| {
+                let m = &e.machine;
+                m.name != self.mapping.machine
+                    && m.environment == self.environment
+                    && !old
+                        .entry(&m.name)
+                        .is_ok_and(|e| e.machine.environment == self.environment)
+            })
+        {
+            return Err(Reason::InUse);
+        }
+        Ok(())
+    }
+
     pub fn scope(&self) -> LeaseScope<'_> {
         LeaseScope {
             job_id: self.job_id,
@@ -33,14 +77,15 @@ impl LeaseRequest {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LeaseStatus {
     Active,
     Overdue,
     Released,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     pub request: LeaseRequest,
     pub acquired_at: u64,

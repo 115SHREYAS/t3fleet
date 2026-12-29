@@ -1,8 +1,8 @@
 use rusqlite::Connection;
 use std::sync::{Arc, Barrier};
 use t3fleet_core::{
-    Coordinator, LeaseRequest, LeaseScope, LeaseStatus, Machine, Mapping, Observation, Provider,
-    Reason, Source, State, Store,
+    Call, Coordinator, Filter, LeaseOwner, LeaseRequest, LeaseScope, LeaseStatus, Machine, Mapping,
+    Observation, Provider, Reason, Reply, Source, State, Store,
 };
 use t3fleet_local::Database;
 use uuid::Uuid;
@@ -118,25 +118,9 @@ fn only_new_jobs_need_a_current_enabled_mapping() {
     );
     machine.enabled = true;
     machine.key.resource = "replacement".into();
-    core.save_machine(machine.clone()).unwrap();
-    assert_eq!(
-        db.acquire_lease(next.clone(), 11),
-        Err(Reason::IdentityMismatch)
-    );
-    next.key = machine.key;
-    assert_eq!(db.acquire_lease(next.clone(), 11), Err(Reason::Unmapped));
-    let mut replacement = next.mapping.clone();
-    replacement.path = "/replacement".into();
-    core.map(replacement.clone(), false).unwrap();
-    assert_eq!(db.acquire_lease(next.clone(), 11), Err(Reason::Unmapped));
-    next.mapping = replacement;
+    assert_eq!(core.save_machine(machine.clone()), Err(Reason::InUse));
     core.pause(true).unwrap();
 
-    let retargeted = LeaseRequest {
-        job_id: first.job_id,
-        ..next.clone()
-    };
-    assert_eq!(db.acquire_lease(retargeted, 20), Err(Reason::IdConflict));
     assert_eq!(db.acquire_lease(first.clone(), 20), Ok(original.clone()));
     assert_eq!(db.inspect_lease(first.scope()), Ok(original));
     let wrong = LeaseScope {
@@ -153,8 +137,105 @@ fn only_new_jobs_need_a_current_enabled_mapping() {
     assert_eq!(released.request, first);
     assert_eq!(db.release_lease(first.scope(), 23), Ok(released));
     assert_eq!(db.release_lease(wrong, 24), Err(Reason::IdentityMismatch));
+    core.save_machine(machine.clone()).unwrap();
+    assert_eq!(
+        db.acquire_lease(next.clone(), 11),
+        Err(Reason::IdentityMismatch)
+    );
+    next.key = machine.key;
+    assert_eq!(db.acquire_lease(next.clone(), 11), Err(Reason::Unmapped));
+    let mut replacement = next.mapping.clone();
+    replacement.path = "/replacement".into();
+    core.map(replacement.clone(), false).unwrap();
+    assert_eq!(db.acquire_lease(next.clone(), 11), Err(Reason::Unmapped));
+    next.mapping = replacement;
+    let retargeted = LeaseRequest {
+        job_id: first.job_id,
+        ..next.clone()
+    };
+    assert_eq!(db.acquire_lease(retargeted, 20), Err(Reason::IdConflict));
+    assert_eq!(
+        db.inspect_lease(first.scope()).unwrap().released_at,
+        Some(22)
+    );
     // Pausing wakes must still allow recording jobs on an available machine.
     assert_eq!(db.acquire_lease(next.clone(), 25).unwrap().request, next);
+}
+
+#[test]
+fn coordinator_keeps_overdue_and_shared_jobs_bound_until_scoped_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let (state, first) = fixture();
+    let db = Database::open(&path).unwrap();
+    db.save(&state).unwrap();
+    let core =
+        Coordinator::open(Arc::new(Database::open(&path).unwrap()), Arc::new(NoCalls)).unwrap();
+    let owner = |id| LeaseOwner {
+        job_id: Uuid::from_u128(id),
+        origin: "local".into(),
+        project: "project".into(),
+    };
+    core.pause(true).unwrap();
+    db.acquire_lease(first.clone(), 1).unwrap();
+    assert!(matches!(
+        core.call(Call::LeaseStatus(owner(1))),
+        Reply::Lease {
+            status: LeaseStatus::Overdue,
+            ..
+        }
+    ));
+    let second = LeaseRequest {
+        job_id: owner(2).job_id,
+        ..first.clone()
+    };
+    assert!(matches!(
+        core.call(Call::LeaseAcquire(second)),
+        Reply::Lease {
+            status: LeaseStatus::Active,
+            ..
+        }
+    ));
+    let mut machine = state.machines[0].machine.clone();
+    machine.environment = "replacement".into();
+    assert_eq!(core.save_machine(machine.clone()), Err(Reason::InUse));
+    let mut alias = state.machines[0].machine.clone();
+    alias.name = "alias".into();
+    alias.key.resource = "other".into();
+    assert_eq!(core.save_machine(alias), Err(Reason::InUse));
+    let mut mapping = first.mapping.clone();
+    mapping.remote = "other".into();
+    assert_eq!(core.map(mapping.clone(), false), Err(Reason::InUse));
+    assert_eq!(core.map(first.mapping.clone(), true), Err(Reason::InUse));
+    mapping.project = "another".into();
+    core.map(mapping, false).unwrap();
+    let wrong = LeaseOwner {
+        project: "another".into(),
+        ..owner(1)
+    };
+    assert!(matches!(
+        core.call(Call::LeaseRelease(wrong)),
+        Reply::Blocked(Reason::IdentityMismatch)
+    ));
+    assert_eq!(core.outstanding_leases().unwrap().len(), 2);
+    assert!(matches!(
+        core.call(Call::LeaseRelease(owner(2))),
+        Reply::Lease {
+            status: LeaseStatus::Released,
+            ..
+        }
+    ));
+    assert_eq!(core.map(first.mapping.clone(), true), Err(Reason::InUse));
+    let Reply::Cached(cached) = core.call(Call::List(Filter::default())) else {
+        panic!()
+    };
+    assert!(cached.paused && cached.journal.is_empty());
+    assert_eq!(cached.machines[0].machine.environment, first.environment);
+    assert!(cached.mappings.contains(&first.mapping));
+    assert_eq!(core.outstanding_leases().unwrap().len(), 1);
+    core.release_lease(owner(1)).unwrap();
+    core.map(first.mapping, true).unwrap();
+    core.save_machine(machine).unwrap();
 }
 
 #[test]
@@ -253,7 +334,12 @@ fn upgrading_a_v1_registry_preserves_the_snapshot_and_keeps_leases_outside_it() 
         .unwrap();
     assert_eq!(version, 1);
     assert_eq!(stored, snapshot);
-    db.save(&State::defaults()).unwrap();
+    assert_eq!(db.save(&State::defaults()), Err(Reason::InUse));
+    db.save(&State {
+        paused: true,
+        ..state
+    })
+    .unwrap();
     drop(db);
     let db = Database::open(&path).unwrap();
     assert_eq!(db.outstanding_leases().unwrap().len(), 257);
