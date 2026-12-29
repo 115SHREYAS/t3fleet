@@ -1,0 +1,51 @@
+{
+  "$schema": "./node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "T3 Wake",
+  "version": "0.1.0",
+  "identifier": "dev.t3wake.desktop",
+  "mainBinaryName": "t3wake",
+  "build": {
+    "frontendDist": "dist",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "T3 Wake",
+        "width": 1000,
+        "height": 700,
+        "minWidth": 640,
+        "minHeight": 500,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": {
+      "resources/t3wake-mcp.exe": "t3wake-mcp.exe",
+      "resources/skills/t3wake/": "skills/t3wake/",
+      "resources/optional/": "optional/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
+    }
+  }
+}

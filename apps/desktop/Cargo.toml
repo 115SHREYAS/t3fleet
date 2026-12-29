@@ -1,0 +1,27 @@
+[package]
+name = "t3wake"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+t3wake-core.workspace = true
+t3wake-providers.workspace = true
+t3wake-local.workspace = true
+tracing.workspace = true
+tracing-subscriber = "0.3"
+tracing-appender = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
