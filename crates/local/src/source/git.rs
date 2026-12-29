@@ -49,19 +49,25 @@ fn validate(path: &str) -> Result<(), Reason> {
     Ok(())
 }
 
-pub(super) fn open(path: &Path) -> Result<Repository, Reason> {
+pub(super) fn origin(path: &Path) -> Result<Repository, Reason> {
     let git = path.join(".git");
-    if path.canonicalize().map_err(storage)? != path
-        || git.canonicalize().map_err(storage)? != git
-        || !git.is_dir()
+    if path.canonicalize().map_err(storage)? != path || git.canonicalize().map_err(storage)? != git
     {
         return Err(Reason::IdentityMismatch);
     }
     let repo = Repository::open(path).map_err(invalid)?;
-    if repo.workdir() != Some(path) || repo.path() != git {
+    if repo.workdir() != Some(path) || (repo.path() != git && !repo.is_worktree()) {
         return Err(Reason::IdentityMismatch);
     }
     Ok(repo)
+}
+
+/// Fleet creates standalone repositories. Never follow a replacement gitfile.
+pub(super) fn open(path: &Path) -> Result<Repository, Reason> {
+    if !path.join(".git").is_dir() {
+        return Err(Reason::IdentityMismatch);
+    }
+    origin(path)
 }
 
 pub(super) fn files(repo: &Repository, revision: Oid) -> Result<Index, Reason> {
@@ -102,27 +108,21 @@ pub(super) fn unpack(repo: &Repository, bytes: &[u8]) -> Result<(), Reason> {
 }
 
 pub(super) fn snapshot(repo: &Repository, files: &Snapshot) -> Result<Oid, Reason> {
-    let mut index = repo.index().map_err(storage)?;
+    // Build from raw blobs so attributes cannot transform digest-pinned bytes.
+    let mut update = git2::build::TreeUpdateBuilder::new();
     for (name, contents) in files {
         validate(name)?;
-        let path = Path::new(name);
-        let dest = repo.workdir().unwrap().join(path);
-        fs::create_dir_all(dest.parent().unwrap()).map_err(storage)?;
-        fs::File::create_new(dest)
-            .and_then(|mut f| f.write_all(contents))
-            .map_err(storage)?;
-        index.add_path(path).map_err(invalid)?;
-        // Do not let attributes or platform line endings change signed bytes.
-        if index.get_path(path, 0).ok_or(Reason::InvalidInput)?.id
-            != Oid::hash_object(git2::ObjectType::Blob, contents).map_err(storage)?
-        {
-            return Err(Reason::IdentityMismatch);
-        }
+        let blob = repo.blob(contents).map_err(storage)?;
+        update.upsert(name.as_str(), blob, git2::FileMode::Blob);
     }
-    index.write().map_err(storage)?;
-    let tree = repo
-        .find_tree(index.write_tree().map_err(storage)?)
+    let empty = repo
+        .treebuilder(None)
+        .and_then(|b| b.write())
         .map_err(storage)?;
+    let tree = update
+        .create_updated(repo, &repo.find_tree(empty).map_err(storage)?)
+        .map_err(invalid)?;
+    let tree = repo.find_tree(tree).map_err(storage)?;
     let who = Signature::new("Fleet", "fleet@localhost", &Time::new(0, 0)).map_err(storage)?;
     repo.commit(None, &who, &who, "Explicit snapshot", &tree, &[])
         .map_err(storage)
@@ -139,10 +139,15 @@ pub(super) fn checkout(repo: &Repository, id: Oid, job: Uuid) -> Result<(), Reas
             .disable_filters(true),
     ))
     .map_err(storage)?;
-    clean(repo, id, job)
+    clean(repo, id, job, true)
 }
 
-pub(super) fn clean(repo: &Repository, id: Oid, job: Uuid) -> Result<(), Reason> {
+pub(super) fn clean(
+    repo: &Repository,
+    id: Oid,
+    job: Uuid,
+    include_ignored: bool,
+) -> Result<(), Reason> {
     if repo.head().map_err(invalid)?.target() != Some(id)
         || fs::read_to_string(repo.path().join("fleet-job")).map_err(storage)? != job.to_string()
     {
@@ -151,7 +156,7 @@ pub(super) fn clean(repo: &Repository, id: Oid, job: Uuid) -> Result<(), Reason>
     let mut options = git2::StatusOptions::new();
     options
         .include_untracked(true)
-        .include_ignored(true)
+        .include_ignored(include_ignored)
         .recurse_untracked_dirs(true);
     if repo.state() != RepositoryState::Clean
         || !repo

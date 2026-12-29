@@ -160,7 +160,7 @@ impl<'a> SourceHost<'a> {
             if overlaps(path, &workspaces) || overlaps(path, &artifacts) {
                 return Err(Reason::InvalidInput);
             }
-            git::open(path)?;
+            git::origin(path)?;
         }
         Ok(Self {
             db,
@@ -214,6 +214,7 @@ impl<'a> SourceHost<'a> {
             &git::open(&w.directory)?,
             git::oid(&w.revision)?,
             job.job_id,
+            true,
         )?;
         Ok(w)
     }
@@ -242,7 +243,7 @@ impl<'a> SourceHost<'a> {
         let (id, snapshot_digest) = match input {
             Input::Git(revision) | Input::Integration { revision, .. } => {
                 let id = git::oid(revision)?;
-                let origin = git::open(self.repository.as_deref().ok_or(Reason::Unmapped)?)?;
+                let origin = git::origin(self.repository.as_deref().ok_or(Reason::Unmapped)?)?;
                 git::unpack(&repo, &git::pack(&origin, &[id])?)?;
                 if let Input::Integration {
                     base,

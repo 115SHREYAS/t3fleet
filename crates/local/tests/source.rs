@@ -1,5 +1,8 @@
 use git2::{Oid, Repository, Signature};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use t3fleet_core::{Kind, Money, Rate, Reason, ReservationRequest, RunBudget, RunOwner};
 use t3fleet_local::{
     Database,
@@ -107,15 +110,12 @@ impl Run {
         }
     }
 
+    fn with_repo(&self, repo: Option<&Path>) -> Result<SourceHost<'_>, Reason> {
+        SourceHost::new(&self.db, &self.owner, repo, &self.work, &self.artifacts)
+    }
+
     fn host(&self) -> SourceHost<'_> {
-        SourceHost::new(
-            &self.db,
-            &self.owner,
-            self.origin.workdir(),
-            &self.work,
-            &self.artifacts,
-        )
-        .unwrap()
+        self.with_repo(self.origin.workdir()).unwrap()
     }
 }
 
@@ -175,16 +175,7 @@ fn require_exact_active_destination_lease_and_repository() {
     wrong = job.clone();
     wrong.target.owner.project = "other".into();
     assert_eq!(prepare(&wrong), Err(Reason::IdentityMismatch));
-    assert!(
-        SourceHost::new(
-            &run.db,
-            &run.owner,
-            Some(&run.work),
-            &run.work,
-            &run.artifacts
-        )
-        .is_err()
-    );
+    assert!(run.with_repo(Some(&run.work)).is_err());
     let fleet = SimulatedFleet::new(&run.db, Kind::Boat, "account").unwrap();
     fleet.cleanup(&other.target, true, 21).unwrap();
     assert_eq!(prepare(other), Err(Reason::NotRunning));
@@ -202,7 +193,7 @@ fn require_exact_active_destination_lease_and_repository() {
 #[test]
 fn snapshot_is_explicit_digest_bound_and_confined() {
     let run = Run::new();
-    let host = SourceHost::new(&run.db, &run.owner, None, &run.work, &run.artifacts).unwrap();
+    let host = run.with_repo(None).unwrap();
     let job = &run.jobs[0];
     let input = |files: &Snapshot, digest| host.prepare(job, Input::Snapshot { files, digest }, 21);
     for name in [
@@ -223,12 +214,22 @@ fn snapshot_is_explicit_digest_bound_and_confined() {
         );
     }
     assert!(!run.work.join("escape").exists());
-    let files = Snapshot::from([("src/bytes".into(), vec![0, 255, 1])]);
+    let collision = Snapshot::from([("a".into(), vec![1]), ("a/b".into(), vec![2])]);
+    assert!(input(&collision, snapshot_digest(&collision)).is_err());
+    let files = Snapshot::from([
+        ("src/bytes".into(), vec![0, 255, 1]),
+        (".gitattributes".into(), b"* text=auto\n".to_vec()),
+        ("src/crlf".into(), b"first\r\nsecond\r\n".to_vec()),
+    ]);
     assert_eq!(input(&files, [0; 32]), Err(Reason::IdentityMismatch));
     let w = input(&files, snapshot_digest(&files)).unwrap();
     assert_eq!(
         fs::read(w.directory.join("src/bytes")).unwrap(),
         [0, 255, 1]
+    );
+    assert_eq!(
+        fs::read(w.directory.join("src/crlf")).unwrap(),
+        files["src/crlf"]
     );
     assert_eq!(host.verify(job).unwrap(), w);
     assert!(!w.directory.join("base").exists());
@@ -316,7 +317,7 @@ fn lost_export_receipt_recovers_without_the_writer_and_protects_retirement() {
     fs::remove_dir_all(&w.directory).unwrap();
     run.db = Database::open(&run.path).unwrap();
     // The original Git repository is unavailable on the recovery host.
-    let host = SourceHost::new(&run.db, &run.owner, None, &run.work, &run.artifacts).unwrap();
+    let host = run.with_repo(None).unwrap();
     let (saved, pending) = host.recovery(job).unwrap();
     assert_eq!(saved, w);
     let pending = pending.unwrap();
@@ -539,7 +540,7 @@ fn merge_conflict_blocks_tester_even_if_a_resolution_commit_was_supplied() {
 #[test]
 fn snapshot_writers_can_feed_a_separately_authorized_integration_repository() {
     let run = Run::new();
-    let host = SourceHost::new(&run.db, &run.owner, None, &run.work, &run.artifacts).unwrap();
+    let host = run.with_repo(None).unwrap();
     let files = Snapshot::from([("base".into(), b"snapshot".to_vec())]);
     let mut base = String::new();
     for (job, name) in run.jobs.iter().zip(["left", "right"]) {
@@ -580,4 +581,39 @@ fn one_unchanged_writer_permits_only_the_exact_fast_forward() {
         Err(Reason::IdentityMismatch)
     );
     assert_eq!(run.tester(&run.base, &head).unwrap().revision, head);
+}
+
+#[test]
+fn linked_worktree_is_an_authorized_input_but_not_a_fleet_destination() {
+    let run = Run::new();
+    let linked = run._tmp.path().join("linked");
+    run.origin.worktree("linked", &linked, None).unwrap();
+    let job = &run.jobs[0];
+    let host = run.with_repo(Some(&linked)).unwrap();
+    let w = host.prepare(job, Input::Git(&run.base), 21).unwrap();
+    assert_eq!(w.repository, Some(linked.canonicalize().unwrap()));
+    fs::remove_dir_all(w.directory.join(".git")).unwrap();
+    fs::copy(linked.join(".git"), w.directory.join(".git")).unwrap();
+    assert!(host.verify(job).is_err());
+}
+
+#[test]
+fn ignored_build_products_block_initial_verification_but_stay_out_of_export() {
+    let run = Run::new();
+    let job = &run.jobs[0];
+    let host = run.host();
+    let pin = commit(&run.origin, ".gitignore", "target/\n");
+    let w = host.prepare(job, Input::Git(&pin), 21).unwrap();
+    fs::create_dir(w.directory.join("target")).unwrap();
+    fs::write(w.directory.join("target/log"), "output").unwrap();
+    assert_eq!(host.verify(job), Err(Reason::InUse));
+    host.export(job, &pin).unwrap();
+    let restore = Repository::init_bare(run.work.join("restore")).unwrap();
+    import(&restore, &host.read_output(job).unwrap());
+    assert!(
+        !restore
+            .odb()
+            .unwrap()
+            .exists(Oid::hash_object(git2::ObjectType::Blob, b"output").unwrap())
+    );
 }

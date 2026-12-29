@@ -90,7 +90,7 @@ fn lineage(repo: &Repository, base: &str, head: &str) -> Result<Vec<Oid>, Reason
 
 fn capture(w: &Workspace, revision: &str) -> Result<git2::Buf, Reason> {
     let repo = git::open(&w.directory)?;
-    git::clean(&repo, git::oid(revision)?, w.job.job_id)?;
+    git::clean(&repo, git::oid(revision)?, w.job.job_id, false)?;
     git::pack(&repo, &lineage(&repo, &w.revision, revision)?)
 }
 
