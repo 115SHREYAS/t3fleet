@@ -8,6 +8,23 @@ const machine = z.object({ name:z.string(), key, environment:z.string(), enabled
 const observation = z.object({power:z.enum(['running','starting','auto_paused','snapshot','stopped','cooldown','unknown']),at:z.number(),expires:z.number().nullable()})
 const entry = z.object({machine,observed:observation.nullable(),connected:z.number().nullable(),uncertain:z.boolean(),cooldown:z.number()})
 const mapping = z.object({machine:z.string(), origin:z.string(), project:z.string(),remote:z.string(),path:z.string(),source:z.enum(['git','copy'])})
+const lease = z.object({
+  request:z.object({job_id:z.guid(),mapping,key,environment:z.string(),duration_secs:z.int().positive()}),
+  acquired_at:z.int().nonnegative(),released_at:z.null()
+})
+export type Lease = z.infer<typeof lease>
+export const readLeases = async () => z.array(lease).parse(await invoke<unknown>('outstanding_leases'))
+export async function releaseLease({request}:Lease,confirmed:boolean) {
+  if(!confirmed)throw 'Confirm the job ended or never started in T3.'
+  const {job_id,mapping:{origin,project}}=request
+  await invoke('release_lease',{owner:{job_id,origin,project}})
+}
+export function review(lease:Lease,now=Math.floor(Date.now()/1000)){
+  const elapsed=Math.max(0,now-lease.acquired_at)
+  const minutes=Math.floor(elapsed/60)
+  const age=minutes>=60?Math.floor(minutes/60)+'h '+minutes%60+'m':minutes?minutes+'m':elapsed+'s'
+  return {age,overdue:elapsed>=lease.request.duration_secs,due:lease.acquired_at+lease.request.duration_secs}
+}
 const phase = z.union([z.object({status:z.literal('blocked'),reason:z.string()}),z.object({status:z.enum(['approval','waking','inspecting','starting','running'])})])
 const ticket = z.object({id:z.string(),operation:z.string(),machine:z.string(),origin:z.string(),project:z.string(),
   phase,shared:z.boolean(),issued:z.boolean(),updated:z.number(),started:z.number(),deadline:z.number()})
@@ -40,6 +57,7 @@ export const powerLabels = {running:'Running',starting:'Starting',auto_paused:'A
 export function describe(error:unknown):string {
   if(typeof error!=='string')return 'Could not read local state. Check that T3 Fleet is running.'
   const messages:Record<string,string>={
+    in_use:'An outstanding job lease protects this destination. Review it in Activity before changing the mapping or machine.',
     busy:'A request is in progress. Wait for it to finish.',missing_cli:'Check the signed-in CLI path and Ubuntu installation.',
     signed_out:'Sign in to the provider CLI, then test again.',invalid_metadata:'Provider metadata was incomplete or unfamiliar. Check the CLI version.',
     provider_failed:'The provider request failed. Check the CLI session and resource ID.',

@@ -3,11 +3,12 @@
   import { invoke } from '@tauri-apps/api/core'
   import { Monitor, FolderGit2, History, Pause, Play, Settings, Plus, ChevronRight, Server, Pencil, Trash2, X, ShieldCheck, Radio, Power, Clock3, Info } from '@lucide/svelte'
   import icon from '../icons/icon.png'
-  import { read,probe,signIn,setup,date,powerLabels,activity,describe,active,emptyMachine,type Machine,type Mapping,type Snapshot } from './model'
+  import { read,readLeases,releaseLease,review,type Lease,probe,signIn,setup,date,powerLabels,activity,describe,active,emptyMachine,type Machine,type Mapping,type Snapshot } from './model'
   const pages = [{name:'Machines',icon:Monitor},{name:'Projects',icon:FolderGit2},{name:'Activity',icon:History}]
   let page=$state('Machines')
   let selected=$state('')
   let registry=$state<Snapshot>({machines:[],mappings:[],journal:[],paused:false})
+  let leases=$state<Lease[]>(), leaseError=$state(''), selectedLease=$state<Lease>(), confirmed=$state(false)
   let current=$derived(registry.machines.find(e=>e.machine.name===selected)??registry.machines[0])
   let rows=$derived(registry.machines.map(({machine:m})=>({m,count:registry.journal.filter(t=>t.machine===m.name&&active(t)).length})))
   let m=$derived(current?.machine)
@@ -20,6 +21,10 @@
   let lastProbe=$state('')
   async function refresh(){
     try{registry=await read()}catch(e){error=describe(e)}
+    if(page==='Activity'){
+      try{leases=await readLeases();leaseError=''}
+      catch{leaseError='Could not read outstanding job leases. Check the local registry.'}
+    }
   }
   onMount(()=>{
     void refresh()
@@ -61,7 +66,7 @@
 <header>
   <div class="mark"><img src={icon} alt=""/> T3 Fleet</div>
   <nav>{#each pages as p}
-    <button class={{chosen:page===p.name}} onclick={()=>page=p.name}><p.icon size={17}/>{p.name}</button>
+    <button class={{chosen:page===p.name}} onclick={()=>{page=p.name;if(page==='Activity')void refresh()}}><p.icon size={17}/>{p.name}</button>
   {/each}</nav>
   <div class="actions">
     <button class={{paused:registry.paused}} title="Pause or resume wakes" onclick={()=>execute(()=>invoke('pause',{paused:!registry.paused}))}>
@@ -133,6 +138,31 @@
   {:else}
     <h1>Activity</h1>
     <p>Requests from this Windows account. T3 owns task IDs and final results.</p>
+    <h2>Outstanding job leases</h2>
+    {#if leaseError}
+      <div role="alert">{leaseError}</div>
+    {:else if leases}
+      {#each leases as lease (lease.request.job_id)}
+        {const {mapping:p,key,environment,job_id}=$derived(lease.request)}
+        {const {age,overdue,due}=$derived(review(lease))}
+        <div class="record">
+          <div class="row">
+            <strong>{p.project} on {p.machine} · {age} outstanding</strong>
+            <button class="outline" onclick={()=>{selectedLease=lease;confirmed=false;open('release')}}>Review lease</button>
+          </div>
+          <small>Owner {p.origin} · Job {job_id}</small>
+          <small>{key.provider} · Account {key.account} · Resource {key.resource}</small>
+          <small>Environment {environment} · Project {p.remote} · {p.source}</small>
+          <code>{p.path}</code>
+          {#if overdue}
+            <p class="notice">Review overdue since {date(due)}. No release recorded. Check the job in T3.</p>
+          {:else}
+            <small>Awaiting release · Review by {date(due)}</small>
+          {/if}
+        </div>
+      {:else}<p class="empty">No outstanding job leases.</p>{/each}
+    {:else}<p>Reading local leases…</p>{/if}
+    <h2>Wake requests</h2>
     {#each registry.journal as t}
       <div class="record">
         <div class="row"><strong>{t.machine} · {t.project}</strong><small>{date(t.updated)}</small></div>
@@ -144,12 +174,23 @@
   {/if}
 </main>
 <dialog bind:this={dialog} onclose={()=>{editor='';error='';message=''}}>
-  <div class="row"><h2>{editor==='machine'?(adding?'Add machine':'Machine setup'):editor==='project'?'Map project':editor==='remove'?'Remove mapping?':'Settings'}</h2>
+  <div class="row"><h2>{editor==='machine'?(adding?'Add machine':'Machine setup'):editor==='project'?'Map project':editor==='remove'?'Remove mapping?':editor==='release'?'Release this job lease?':'Settings'}</h2>
     <button aria-label="Close" onclick={()=>dialog.close()}><X size={18}/></button></div>
   {#if editor==='settings'}
     <label class="check"><input type="checkbox" checked={startup} onchange={()=>execute(async()=>startup=await signIn(!startup))}/> Launch at Windows sign-in</label>
     <p>Closing this window keeps T3 Fleet in the tray. Quit from the tray to exit. Quitting leaves machines running.</p>
     <h3>Agent integration</h3><p>Register the installed t3fleet-mcp.exe at T3 environment scope and install the bundled t3fleet skill. T3 verifies the link, workspace and revision before work.</p>
+  {:else if editor==='release' && selectedLease}
+    {const lease=$derived(selectedLease)}
+    {const {mapping:p,job_id,environment}=$derived(lease.request)}
+    <p>{p.origin} / {p.project} on {p.machine} · {environment} / {p.remote}</p>
+    <code>{job_id}</code>
+    <p>Release marks only this job finished in Fleet. After the last lease, the destination can be reassigned. This does not cancel a task, detach a wake request or stop the machine.</p>
+    <label class="check"><input type="checkbox" bind:checked={confirmed}/> I verified in T3 that this job ended or never started.</label>
+    <footer>
+      <button onclick={()=>dialog.close()}>Cancel</button>
+      <button class="primary" disabled={busy||!confirmed} onclick={()=>execute(()=>releaseLease(lease,confirmed),true)}>Release lease</button>
+    </footer>
   {:else if editor==='remove'}
     <p>Remove {map.project} from {map.machine}? Files on both machines will stay in place.</p>
     <button class="primary" onclick={()=>execute(()=>invoke('mapping',{value:map,remove:true}),true)}>Remove mapping</button>

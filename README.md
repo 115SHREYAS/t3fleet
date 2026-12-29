@@ -28,7 +28,7 @@ Replace the previous MCP registration and skill with `t3fleet` as described abov
 
 After verifying T3 access for each job, record its exact target with `sandbox_lease_acquire` before delegation. Use the same UUID for the job and T3 client request, separate from any wake waiter. Check `sandbox_lease_status` and call `sandbox_lease_release` with that UUID, original origin and local project after confirming the task ended or never started. These IDs select a record within the local account. T3 remains responsible for authorization and task state.
 
-An outstanding lease protects the machine identity and project mapping from reassignment. A review deadline never stops a machine or releases a job. Pausing wakes still allows recording work on an available machine. Preserve the registry and reconcile uncertain submissions in T3 by client request ID before releasing or retrying.
+An outstanding lease protects the machine identity and project mapping from reassignment. A review deadline never stops a machine or releases a job. Pausing wakes still allows recording work on an available machine. Preserve the registry and reconcile uncertain submissions in T3 by client request ID before releasing or retrying. For manual recovery, open Activity, select Review lease and confirm the job ended or never started. Release affects only that job’s lease.
 
 ## Build
 

@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
-use t3fleet_core::{Coordinator, Key, Machine, Mapping, Observation, Reason, State};
+use t3fleet_core::{
+    Coordinator, Key, Lease, LeaseOwner, Machine, Mapping, Observation, Reason, State,
+};
 use t3fleet_local::{Database, pipe::Listener};
 use t3fleet_providers::{Cli, trusted_cli};
 use tauri::{
@@ -14,6 +16,14 @@ type Core<'a> = tauri::State<'a, Arc<Coordinator>>;
 #[tauri::command]
 fn cached(core: Core<'_>) -> Result<State, Reason> {
     core.snapshot()
+}
+#[tauri::command]
+fn outstanding_leases(core: Core<'_>) -> Result<Vec<Lease>, Reason> {
+    core.outstanding_leases()
+}
+#[tauri::command]
+fn release_lease(core: Core<'_>, owner: LeaseOwner) -> Result<(), Reason> {
+    core.release_lease(owner).map(|_| ())
 }
 #[tauri::command]
 fn pause(core: Core<'_>, paused: bool) -> Result<(), Reason> {
@@ -134,7 +144,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
-            cached, pause, mapping, decide, detach, launch, probe, configure
+            cached,
+            outstanding_leases,
+            release_lease,
+            pause,
+            mapping,
+            decide,
+            detach,
+            launch,
+            probe,
+            configure
         ])
         .on_window_event(|w, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
