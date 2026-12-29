@@ -468,6 +468,7 @@ impl SimulatedFleet<'_> {
                 }) {
                     return Err(Reason::InUse);
                 }
+                crate::source::check_retirement(db, target)?;
                 let activity = run.activity(now);
                 let r = activity
                     .reservations

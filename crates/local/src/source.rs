@@ -1,6 +1,9 @@
 //! Host-only local source simulation. The trusted caller authorizes the project,
 //! repository, pin and private storage roots. No filesystem operation is on MCP.
 mod git;
+mod output;
+pub use output::Output;
+pub(super) use output::{check_release, check_retirement};
 
 use crate::{
     Database, lease,
@@ -34,6 +37,12 @@ pub fn snapshot_digest(files: &Snapshot) -> [u8; 32] {
 
 pub enum Input<'a> {
     Git(&'a str),
+    /// A T3-selected merge of the two exact writer outputs.
+    Integration {
+        base: &'a str,
+        writers: [&'a Job; 2],
+        revision: &'a str,
+    },
     Snapshot {
         files: &'a Snapshot,
         digest: [u8; 32],
@@ -76,6 +85,8 @@ pub struct Workspace {
     pub repository: Option<PathBuf>,
     pub revision: String,
     pub snapshot_digest: Option<[u8; 32]>,
+    pub writers: Option<[Uuid; 2]>,
+    pub artifact: PathBuf,
 }
 
 pub struct SourceHost<'a> {
@@ -83,6 +94,7 @@ pub struct SourceHost<'a> {
     owner: &'a RunOwner,
     repository: Option<PathBuf>,
     workspaces: PathBuf,
+    artifacts: PathBuf,
 }
 
 fn storage<T>(_: T) -> Reason {
@@ -95,6 +107,13 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             job_id TEXT PRIMARY KEY NOT NULL REFERENCES job_leases(job_id),
             operation TEXT NOT NULL REFERENCES temporary_operations(operation),
             workspace TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS source_target ON source_jobs(operation);
+        CREATE TABLE IF NOT EXISTS source_exports(
+            job_id TEXT PRIMARY KEY NOT NULL REFERENCES source_jobs(job_id),
+            revision TEXT NOT NULL,
+            digest BLOB NOT NULL,
+            verified INTEGER NOT NULL DEFAULT 0
         ) STRICT;",
     )
 }
@@ -112,13 +131,6 @@ fn lookup(db: &Connection, id: Uuid) -> Result<Option<Workspace>, Reason> {
         .transpose()
 }
 
-pub(super) fn check_release(db: &Connection, id: Uuid) -> Result<(), Reason> {
-    if lookup(db, id)?.is_some() {
-        return Err(Reason::InUse);
-    }
-    Ok(())
-}
-
 fn root(path: &Path) -> Result<PathBuf, Reason> {
     if !path.is_absolute() || !path.is_dir() {
         return Err(Reason::InvalidInput);
@@ -127,18 +139,24 @@ fn root(path: &Path) -> Result<PathBuf, Reason> {
 }
 
 impl<'a> SourceHost<'a> {
-    /// Use a private, existing workspace root outside the authorized repository.
+    /// Use disjoint, existing private roots outside the authorized repository.
     /// Snapshot-only hosts need no input repository.
     pub fn new(
         db: &'a Database,
         owner: &'a RunOwner,
         repository: Option<&Path>,
         workspaces: &Path,
+        artifacts: &Path,
     ) -> Result<Self, Reason> {
         let workspaces = root(workspaces)?;
+        let artifacts = root(artifacts)?;
+        let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+        if overlaps(&artifacts, &workspaces) {
+            return Err(Reason::InvalidInput);
+        }
         let repository = repository.map(root).transpose()?;
         if let Some(path) = &repository {
-            if path.starts_with(&workspaces) || workspaces.starts_with(path) {
+            if overlaps(path, &workspaces) || overlaps(path, &artifacts) {
                 return Err(Reason::InvalidInput);
             }
             git::open(path)?;
@@ -148,6 +166,7 @@ impl<'a> SourceHost<'a> {
             owner,
             repository,
             workspaces,
+            artifacts,
         })
     }
 
@@ -163,12 +182,17 @@ impl<'a> SourceHost<'a> {
         Ok(())
     }
 
+    fn artifact(&self, id: Uuid) -> PathBuf {
+        self.artifacts.join(format!("{id}.pack"))
+    }
+
     fn bound(&self, db: &Connection, job: &Job) -> Result<Workspace, Reason> {
         let w = lookup(db, job.job_id)?.ok_or(Reason::InvalidInput)?;
         if w.job != *job
             || job.target.owner != *self.owner
             || w.directory.parent() != Some(&self.workspaces)
             || w.repository != self.repository
+            || w.artifact != self.artifact(job.job_id)
         {
             return Err(Reason::IdentityMismatch);
         }
@@ -214,11 +238,21 @@ impl<'a> SourceHost<'a> {
     pub fn prepare(&self, job: &Job, input: Input<'_>, now: u64) -> Result<Workspace, Reason> {
         self.db.transaction(|db| self.destination(db, job, now))?;
         let (dir, repo) = self.stage()?;
+        let mut writers = None;
         let (id, snapshot_digest) = match input {
-            Input::Git(revision) => {
+            Input::Git(revision) | Input::Integration { revision, .. } => {
                 let id = git::oid(revision)?;
                 let origin = git::open(self.repository.as_deref().ok_or(Reason::Unmapped)?)?;
                 git::unpack(&repo, &git::pack(&origin, &[id])?)?;
+                if let Input::Integration {
+                    base,
+                    writers: jobs,
+                    ..
+                } = input
+                {
+                    self.integration(&repo, id, job, base, jobs)?;
+                    writers = Some(jobs.map(|w| w.job_id));
+                }
                 (id, None)
             }
             Input::Snapshot { files, digest } => {
@@ -236,6 +270,8 @@ impl<'a> SourceHost<'a> {
             repository: self.repository.clone(),
             revision: id.to_string(),
             snapshot_digest,
+            writers,
+            artifact: self.artifact(job.job_id),
         };
         let source = if snapshot_digest.is_some() {
             Source::Copy

@@ -14,6 +14,7 @@ struct Run {
     path: PathBuf,
     origin: Repository,
     work: PathBuf,
+    artifacts: PathBuf,
     owner: RunOwner,
     jobs: [Job; 3],
     base: String,
@@ -91,12 +92,15 @@ impl Run {
         let base = commit(&origin, "base", "base\n");
         let work = tmp.path().join("work");
         fs::create_dir(&work).unwrap();
+        let artifacts = tmp.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
         Self {
             _tmp: tmp,
             db,
             path,
             origin,
             work,
+            artifacts,
             owner,
             jobs,
             base,
@@ -104,7 +108,14 @@ impl Run {
     }
 
     fn host(&self) -> SourceHost<'_> {
-        SourceHost::new(&self.db, &self.owner, self.origin.workdir(), &self.work).unwrap()
+        SourceHost::new(
+            &self.db,
+            &self.owner,
+            self.origin.workdir(),
+            &self.work,
+            &self.artifacts,
+        )
+        .unwrap()
     }
 }
 
@@ -164,7 +175,16 @@ fn require_exact_active_destination_lease_and_repository() {
     wrong = job.clone();
     wrong.target.owner.project = "other".into();
     assert_eq!(prepare(&wrong), Err(Reason::IdentityMismatch));
-    assert!(SourceHost::new(&run.db, &run.owner, Some(&run.work), &run.work).is_err());
+    assert!(
+        SourceHost::new(
+            &run.db,
+            &run.owner,
+            Some(&run.work),
+            &run.work,
+            &run.artifacts
+        )
+        .is_err()
+    );
     let fleet = SimulatedFleet::new(&run.db, Kind::Boat, "account").unwrap();
     fleet.cleanup(&other.target, true, 21).unwrap();
     assert_eq!(prepare(other), Err(Reason::NotRunning));
@@ -182,7 +202,7 @@ fn require_exact_active_destination_lease_and_repository() {
 #[test]
 fn snapshot_is_explicit_digest_bound_and_confined() {
     let run = Run::new();
-    let host = SourceHost::new(&run.db, &run.owner, None, &run.work).unwrap();
+    let host = SourceHost::new(&run.db, &run.owner, None, &run.work, &run.artifacts).unwrap();
     let job = &run.jobs[0];
     let input = |files: &Snapshot, digest| host.prepare(job, Input::Snapshot { files, digest }, 21);
     for name in [
@@ -247,5 +267,270 @@ fn symlink_in_a_git_tree_never_reaches_the_workspace() {
         run.host().prepare(&run.jobs[0], Input::Git(&pin), 21),
         Err(Reason::InvalidInput)
     );
+    assert_eq!(fs::read_dir(&run.work).unwrap().count(), 0);
+}
+
+fn scope(job: &Job) -> t3fleet_core::LeaseScope<'_> {
+    t3fleet_core::LeaseScope {
+        job_id: job.job_id,
+        origin: &job.target.owner.origin,
+        project: &job.target.owner.project,
+    }
+}
+
+fn import(repo: &Repository, bytes: &[u8]) {
+    use std::io::Write;
+    let odb = repo.odb().unwrap();
+    let mut writer = odb.packwriter().unwrap();
+    writer.write_all(bytes).unwrap();
+    writer.commit().unwrap();
+}
+
+#[test]
+fn lost_export_receipt_recovers_without_the_writer_and_protects_retirement() {
+    let mut run = Run::new();
+    let job = &run.jobs[0];
+    let w = run.host().prepare(job, Input::Git(&run.base), 21).unwrap();
+    let head = commit(
+        &Repository::open(&w.directory).unwrap(),
+        "result",
+        "retained",
+    );
+    let sql = rusqlite::Connection::open(&run.path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER lose BEFORE UPDATE ON source_exports
+        BEGIN SELECT RAISE(ABORT,'lost receipt'); END;",
+    )
+    .unwrap();
+    assert_eq!(run.host().export(job, &head), Err(Reason::Storage));
+    assert!(w.artifact.is_file());
+    assert_eq!(run.db.release_lease(scope(job), 32), Err(Reason::InUse));
+    assert_eq!(
+        SimulatedFleet::new(&run.db, Kind::Boat, "account")
+            .unwrap()
+            .cleanup(&job.target, true, 33),
+        Err(Reason::InUse)
+    );
+    sql.execute_batch("DROP TRIGGER lose").unwrap();
+    drop(sql);
+    fs::remove_dir_all(&w.directory).unwrap();
+    run.db = Database::open(&run.path).unwrap();
+    let host = run.host();
+    let (saved, pending) = host.recovery(job).unwrap();
+    assert_eq!(saved, w);
+    let pending = pending.unwrap();
+    assert_eq!(pending.revision, head);
+    assert!(!pending.verified);
+    assert_eq!(host.export(job, &run.base), Err(Reason::IdConflict));
+    let output = host.export(job, &head).unwrap();
+    assert!(output.verified);
+    assert_eq!(output.digest, pending.digest);
+    let bytes = host.read_output(job).unwrap();
+    let restore = Repository::init_bare(run.work.join("restore")).unwrap();
+    import(&restore, &bytes);
+    let commit = restore.find_commit(Oid::from_str(&head).unwrap()).unwrap();
+    assert_eq!(commit.parent(0).unwrap().id().to_string(), run.base);
+    let tree = commit.tree().unwrap();
+    assert_eq!(
+        restore
+            .find_blob(tree.get_name("result").unwrap().id())
+            .unwrap()
+            .content(),
+        b"retained"
+    );
+    fs::write(&w.artifact, "corrupt").unwrap();
+    assert_eq!(host.read_output(job), Err(Reason::IdentityMismatch));
+    assert_eq!(
+        run.db.release_lease(scope(job), 40),
+        Err(Reason::IdentityMismatch)
+    );
+    fs::write(&w.artifact, &bytes).unwrap();
+    run.db.release_lease(scope(job), 40).unwrap();
+    let fleet = SimulatedFleet::new(&run.db, Kind::Boat, "account").unwrap();
+    fs::remove_file(&w.artifact).unwrap();
+    assert_eq!(fleet.cleanup(&job.target, true, 41), Err(Reason::Storage));
+    fs::write(&w.artifact, &bytes).unwrap();
+    fleet.cleanup(&job.target, true, 42).unwrap();
+    assert_eq!(host.export(job, &head).unwrap(), output);
+}
+
+#[test]
+fn dirty_wrong_or_unrelated_output_never_authorizes_release() {
+    let run = Run::new();
+    let host = run.host();
+    let job = &run.jobs[0];
+    let w = host.prepare(job, Input::Git(&run.base), 21).unwrap();
+    let repo = Repository::open(&w.directory).unwrap();
+    let mut other = job.clone();
+    other.target = run.jobs[1].target.clone();
+    assert_eq!(
+        host.export(&other, &run.base),
+        Err(Reason::IdentityMismatch)
+    );
+    fs::write(w.directory.join("pending"), "untracked").unwrap();
+    assert_eq!(host.export(job, &run.base), Err(Reason::InUse));
+    let head = commit(&repo, "pending", "committed");
+    assert_eq!(host.export(job, &run.base), Err(Reason::IdentityMismatch));
+    let tree = repo
+        .find_commit(Oid::from_str(&head).unwrap())
+        .unwrap()
+        .tree()
+        .unwrap();
+    let who = Signature::now("Fixture", "test@localhost").unwrap();
+    let orphan = repo
+        .commit(None, &who, &who, "unrelated", &tree, &[])
+        .unwrap();
+    repo.set_head_detached(orphan).unwrap();
+    assert_eq!(
+        host.export(job, &orphan.to_string()),
+        Err(Reason::IdentityMismatch)
+    );
+    assert_eq!(host.recovery(job).unwrap(), (w, None));
+    assert_eq!(run.db.release_lease(scope(job), 30), Err(Reason::InUse));
+}
+
+#[test]
+fn cannot_overwrite_an_existing_artifact_or_follow_it_outside_storage() {
+    let run = Run::new();
+    let job = &run.jobs[0];
+    let files = Snapshot::from([("data".into(), b"example".to_vec())]);
+    let host = run.host();
+    let w = host
+        .prepare(
+            job,
+            Input::Snapshot {
+                files: &files,
+                digest: snapshot_digest(&files),
+            },
+            21,
+        )
+        .unwrap();
+    fs::write(&w.artifact, b"existing").unwrap();
+    assert_eq!(host.export(job, &w.revision), Err(Reason::IdentityMismatch));
+    assert_eq!(fs::read(&w.artifact).unwrap(), b"existing");
+    assert!(!host.recovery(job).unwrap().1.unwrap().verified);
+    fs::remove_file(&w.artifact).unwrap();
+    let output = host.export(job, &w.revision).unwrap();
+    assert!(output.verified);
+    #[cfg(unix)]
+    {
+        let outside = run.work.join("other");
+        fs::rename(&w.artifact, &outside).unwrap();
+        std::os::unix::fs::symlink(outside, &w.artifact).unwrap();
+        assert_eq!(host.read_output(job), Err(Reason::IdentityMismatch));
+    }
+}
+
+// T3, independently of Fleet, chooses the commit. This fixture can also
+// deliberately drop one change while retaining both parent IDs.
+fn select(run: &Run, drop_right: bool) -> String {
+    let repo = &run.origin;
+    let load = |job| {
+        let host = run.host();
+        import(repo, &host.read_output(job).unwrap());
+        let id = host.recovery(job).unwrap().1.unwrap().revision;
+        repo.find_commit(Oid::from_str(&id).unwrap()).unwrap()
+    };
+    let a = load(&run.jobs[0]);
+    let b = load(&run.jobs[1]);
+    let tree = if drop_right {
+        a.tree().unwrap()
+    } else {
+        let base = a.parent(0).unwrap().tree().unwrap();
+        let mut index = repo
+            .merge_trees(&base, &a.tree().unwrap(), &b.tree().unwrap(), None)
+            .unwrap();
+        assert!(!index.has_conflicts());
+        repo.find_tree(index.write_tree_to(repo).unwrap()).unwrap()
+    };
+    let who = Signature::now("T3", "test@localhost").unwrap();
+    repo.commit(None, &who, &who, "integration", &tree, &[&a, &b])
+        .unwrap()
+        .to_string()
+}
+
+impl Run {
+    fn writer(&self, n: usize, file: &str, data: &str) -> PathBuf {
+        let job = &self.jobs[n];
+        let host = self.host();
+        let w = host.prepare(job, Input::Git(&self.base), 21).unwrap();
+        let head = commit(&Repository::open(&w.directory).unwrap(), file, data);
+        host.export(job, &head).unwrap();
+        self.db.release_lease(scope(job), 31).unwrap();
+        fs::remove_dir_all(w.directory).unwrap();
+        w.artifact
+    }
+
+    fn tester(
+        &self,
+        base: &str,
+        revision: &str,
+    ) -> Result<t3fleet_local::source::Workspace, Reason> {
+        let [a, b, t] = &self.jobs;
+        self.host().prepare(
+            t,
+            Input::Integration {
+                base,
+                writers: [a, b],
+                revision,
+            },
+            32,
+        )
+    }
+}
+
+#[test]
+fn tester_requires_both_durable_outputs_the_requested_base_and_exact_combined_revision() {
+    let run = Run::new();
+    let path = run.writer(0, "backend", "one");
+    assert_eq!(run.tester(&run.base, &run.base), Err(Reason::InvalidInput));
+    run.writer(1, "frontend", "two");
+    let selected = select(&run, false);
+    let dropped = select(&run, true);
+    assert_eq!(
+        run.tester(&run.base, &dropped),
+        Err(Reason::IdentityMismatch)
+    );
+    assert_eq!(
+        run.tester(&run.base, &run.base),
+        Err(Reason::IdentityMismatch)
+    );
+    assert_eq!(
+        run.tester(&selected, &selected),
+        Err(Reason::IdentityMismatch)
+    );
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(run.tester(&run.base, &selected).is_err());
+    assert!(run.db.outstanding_leases().unwrap().is_empty());
+    fs::write(path, bytes).unwrap();
+    let w = run.tester(&run.base, &selected).unwrap();
+    assert_eq!(w.revision, selected);
+    assert_eq!(w.writers, Some([run.jobs[0].job_id, run.jobs[1].job_id]));
+    assert_eq!(
+        fs::read_to_string(w.directory.join("backend")).unwrap(),
+        "one"
+    );
+    assert_eq!(
+        fs::read_to_string(w.directory.join("frontend")).unwrap(),
+        "two"
+    );
+    let tester = &run.jobs[2];
+    assert_eq!(run.host().verify(tester).unwrap(), w);
+    run.host().export(tester, &selected).unwrap();
+    run.db.release_lease(scope(tester), 40).unwrap();
+}
+
+#[test]
+fn merge_conflict_blocks_tester_even_if_a_resolution_commit_was_supplied() {
+    let run = Run::new();
+    run.writer(0, "base", "one");
+    run.writer(1, "base", "two");
+    let resolved = select(&run, true);
+    assert_eq!(
+        run.tester(&run.base, &resolved),
+        Err(Reason::IdentityMismatch)
+    );
+    assert!(run.db.outstanding_leases().unwrap().is_empty());
     assert_eq!(fs::read_dir(&run.work).unwrap().count(), 0);
 }
