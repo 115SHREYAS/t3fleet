@@ -158,16 +158,19 @@ pub(super) fn clean(
         .include_untracked(true)
         .include_ignored(include_ignored)
         .recurse_untracked_dirs(true);
+    // Clean filters can report a content-only modification even when the
+    // raw bytes match the pinned blob. Defer only that check to the hashes below.
+    let statuses = repo.statuses(Some(&mut options)).map_err(storage)?;
     if repo.state() != RepositoryState::Clean
-        || !repo
-            .statuses(Some(&mut options))
-            .map_err(storage)?
-            .is_empty()
+        || statuses.iter().any(|entry| {
+            entry.status() != git2::Status::WT_MODIFIED
+                || entry
+                    .index_to_workdir()
+                    .is_none_or(|d| d.old_file().mode() != d.new_file().mode())
+        })
     {
         return Err(Reason::InUse);
     }
-    // Status can trust cached stat bits, filters and assume-unchanged flags.
-    // Verify the exact bytes independently, including on acknowledgement replay.
     for entry in files(repo, id)?.iter() {
         let path = repo
             .workdir()

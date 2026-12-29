@@ -218,21 +218,39 @@ fn snapshot_is_explicit_digest_bound_and_confined() {
     assert!(input(&collision, snapshot_digest(&collision)).is_err());
     let files = Snapshot::from([
         ("src/bytes".into(), vec![0, 255, 1]),
-        (".gitattributes".into(), b"* text=auto\n".to_vec()),
-        ("src/crlf".into(), b"first\r\nsecond\r\n".to_vec()),
+        (
+            ".gitattributes".into(),
+            b"*.txt text\n*.lf text eol=lf\n*.win text eol=crlf\n*.auto text=auto\n".to_vec(),
+        ),
+        ("src/crlf.auto".into(), b"first\r\nsecond\r\n".to_vec()),
+        ("crlf.txt".into(), b"always\r\n".to_vec()),
+        ("src/crlf.lf".into(), b"unix\r\n".to_vec()),
+        ("src/crlf.win".into(), b"windows\r\n".to_vec()),
     ]);
     assert_eq!(input(&files, [0; 32]), Err(Reason::IdentityMismatch));
     let w = input(&files, snapshot_digest(&files)).unwrap();
-    assert_eq!(
-        fs::read(w.directory.join("src/bytes")).unwrap(),
-        [0, 255, 1]
-    );
-    assert_eq!(
-        fs::read(w.directory.join("src/crlf")).unwrap(),
-        files["src/crlf"]
-    );
+    for (name, bytes) in &files {
+        assert_eq!(&fs::read(w.directory.join(name)).unwrap(), bytes);
+    }
     assert_eq!(host.verify(job).unwrap(), w);
     assert!(!w.directory.join("base").exists());
+    let file = w.directory.join("crlf.txt");
+    fs::write(&file, b"always\n").unwrap();
+    assert!(host.verify(job).is_err());
+    fs::write(&file, &files["crlf.txt"]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(host.verify(job), Err(Reason::InUse));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert_eq!(host.verify(job).unwrap(), w);
+    let repo = Repository::open(&w.directory).unwrap();
+    let mut index = repo.index().unwrap();
+    index.remove_path(Path::new("crlf.txt")).unwrap();
+    index.write().unwrap();
+    assert_eq!(host.export(job, &w.revision), Err(Reason::InUse));
 }
 
 #[test]
