@@ -1,9 +1,9 @@
 {
   "$schema": "./node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "T3 Wake",
+  "productName": "T3 Fleet",
   "version": "0.1.0",
-  "identifier": "dev.t3wake.desktop",
-  "mainBinaryName": "t3wake",
+  "identifier": "dev.t3fleet.desktop",
+  "mainBinaryName": "t3fleet",
   "build": {
     "frontendDist": "dist",
     "beforeBuildCommand": "npm run build"
@@ -12,7 +12,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "T3 Wake",
+        "title": "T3 Fleet",
         "width": 1000,
         "height": 700,
         "minWidth": 640,
@@ -34,8 +34,8 @@
       "icons/icon.png"
     ],
     "resources": {
-      "resources/t3wake-mcp.exe": "t3wake-mcp.exe",
-      "resources/skills/t3wake/": "skills/t3wake/",
+      "resources/t3fleet-mcp.exe": "t3fleet-mcp.exe",
+      "resources/skills/t3fleet/": "skills/t3fleet/",
       "resources/optional/": "optional/"
     },
     "windows": {

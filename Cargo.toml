@@ -7,9 +7,9 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-t3wake-core = { path = "crates/core" }
-t3wake-providers = { path = "crates/providers" }
-t3wake-local = { path = "crates/local" }
+t3fleet-core = { path = "crates/core" }
+t3fleet-providers = { path = "crates/providers" }
+t3fleet-local = { path = "crates/local" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full", "test-util"] }

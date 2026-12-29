@@ -6,7 +6,7 @@
 *.log
 *.sqlite*
 /artifacts/
-**/resources/t3wake-mcp.exe
+**/resources/*-mcp.exe
 **/resources/skills/
 **/resources/optional/
 .env

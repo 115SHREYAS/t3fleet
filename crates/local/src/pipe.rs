@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use t3wake_core::Coordinator;
+use t3fleet_core::Coordinator;
 use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
     time::{sleep, timeout},
@@ -64,7 +64,7 @@ fn user() -> io::Result<String> {
     sid(unsafe { GetCurrentProcess() })
 }
 fn name() -> io::Result<String> {
-    Ok(format!(r"\\.\pipe\T3Wake-v1-{}", user()?))
+    Ok(format!(r"\\.\pipe\T3Fleet-v1-{}", user()?))
 }
 fn authenticate(handle: HANDLE, server: Option<&Path>) -> io::Result<()> {
     unsafe {
@@ -98,8 +98,7 @@ fn authenticate(handle: HANDLE, server: Option<&Path>) -> io::Result<()> {
     }
     Ok(())
 }
-fn create(first: bool) -> io::Result<NamedPipeServer> {
-    let path = name()?;
+fn create(path: String, first: bool) -> io::Result<NamedPipeServer> {
     let acl: Vec<u16> = format!("D:P(A;;GA;;;{})\0", user()?)
         .encode_utf16()
         .collect();
@@ -128,18 +127,29 @@ fn create(first: bool) -> io::Result<NamedPipeServer> {
         result
     }
 }
-pub struct Listener(NamedPipeServer);
+pub struct Listener {
+    server: NamedPipeServer,
+    // Reserve the earlier coordinator's endpoint so it cannot issue a second wake.
+    _legacy_guard: NamedPipeServer,
+}
 impl Listener {
     /// Acquire before opening SQLite or running recovery. Keep one pipe instance alive at all times.
     pub fn bind() -> io::Result<Self> {
-        Ok(Self(create(true)?))
+        let legacy = format!(r"\\.\pipe\T3Wake-v1-{}", user()?);
+        Ok(Self {
+            _legacy_guard: create(legacy, true).map_err(|e| {
+                io::Error::new(e.kind(), format!("Cannot reserve the previous coordinator pipe. Quit T3 Wake before starting T3 Fleet. {e}"))
+            })?,
+            server: create(name()?, true)?,
+        })
     }
     pub async fn serve(self, core: Arc<Coordinator>) -> io::Result<()> {
-        let mut server = self.0;
+        let mut server = self.server;
+        let _legacy_guard = self._legacy_guard;
         let slots = Arc::new(tokio::sync::Semaphore::new(32));
         loop {
             server.connect().await?;
-            let connected = std::mem::replace(&mut server, create(false)?);
+            let connected = std::mem::replace(&mut server, create(name()?, false)?);
             if authenticate(connected.as_raw_handle(), None).is_err() {
                 continue;
             }
@@ -156,7 +166,7 @@ impl Listener {
 }
 
 pub async fn call(call: Call) -> io::Result<Reply> {
-    let exe = std::env::current_exe()?.with_file_name("t3wake.exe");
+    let exe = std::env::current_exe()?.with_file_name("t3fleet.exe");
     let path = name()?;
     let mut launched = false;
     for _ in 0..80 {

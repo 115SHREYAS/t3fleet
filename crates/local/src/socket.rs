@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use t3wake_core::Coordinator;
+use t3fleet_core::Coordinator;
 use tokio::{
     net::{UnixListener, UnixStream},
     time::timeout,
@@ -22,23 +22,35 @@ fn path(dir: &Path) -> io::Result<PathBuf> {
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(dir.join("wake.sock"))
+    Ok(dir.join("fleet.sock"))
 }
-pub struct Listener(UnixListener, PathBuf);
-impl Drop for Listener {
+struct Endpoint(UnixListener, PathBuf);
+impl Endpoint {
+    fn bind(p: PathBuf) -> io::Result<Self> {
+        Ok(Self(UnixListener::bind(&p)?, p))
+    }
+}
+impl Drop for Endpoint {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.1);
     }
 }
+pub struct Listener {
+    server: Endpoint,
+    _legacy_guard: Endpoint,
+}
 impl Listener {
     pub fn bind(dir: &Path) -> io::Result<Self> {
         let p = path(dir)?;
-        Ok(Self(UnixListener::bind(&p)?, p))
+        Ok(Self {
+            _legacy_guard: Endpoint::bind(dir.join("wake.sock"))?,
+            server: Endpoint::bind(p)?,
+        })
     }
     pub async fn serve(self, core: Arc<Coordinator>) -> io::Result<()> {
         loop {
-            let (stream, _) = self.0.accept().await?;
-            if stream.peer_cred()?.uid() != fs::metadata(&self.1)?.uid() {
+            let (stream, _) = self.server.0.accept().await?;
+            if stream.peer_cred()?.uid() != fs::metadata(&self.server.1)?.uid() {
                 continue;
             }
             let core = core.clone();

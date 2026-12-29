@@ -1,9 +1,9 @@
 ---
-name: t3wake
+name: t3fleet
 description: Prepare a mapped sandbox for actual T3 work from its Windows origin. Use for named remote jobs, source checks and delegation. For status questions use only sandbox_list.
 ---
 
-# T3 Wake
+# T3 Fleet
 
 Run this workflow on the initiating host. Do not assume transitive links. Honor any existing machine-specific preflight, such as instabox-on-demand. Use one power owner for a request. If a mandatory local preflight already issued a wake, skip prepare and wait for T3. Never run a second wake through either path.
 

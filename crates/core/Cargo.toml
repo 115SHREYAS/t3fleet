@@ -1,5 +1,5 @@
 [package]
-name = "t3wake-core"
+name = "t3fleet-core"
 version.workspace = true
 edition.workspace = true
 

@@ -21,7 +21,7 @@ def wait_for(condition):
 def check(mode, binaries):
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         home = Path(tmp)
-        env = dict(PATH="/usr/bin:/bin", HOME=tmp, T3WAKE_SOCKET_DIR=tmp)
+        env = dict(PATH="/usr/bin:/bin", HOME=tmp, T3FLEET_SOCKET_DIR=tmp)
         mock = home / ".ascii/bin/boat"
         mock.parent.mkdir(parents=True)
         mock.write_text("""#!/bin/sh
@@ -60,14 +60,14 @@ esac
             return proc
 
         def start():
-            host = spawn(binaries / "t3wake", "--headless", tmp)
+            host = spawn(binaries / "t3fleet", "--headless", tmp)
             for _ in range(100):
-                if (home / "wake.sock").exists() and not (home / "bootstrap.json").exists():
+                if (home / "fleet.sock").exists() and not (home / "bootstrap.json").exists():
                     return host
                 time.sleep(0.02)
             raise RuntimeError("headless startup failed")
         host = start()
-        clients = [spawn(binaries / "t3wake-mcp") for _ in maps]
+        clients = [spawn(binaries / "t3fleet-mcp") for _ in maps]
         def rpc(p, method, params, notify=False):
             m = dict(jsonrpc="2.0", method=method, params=params)
             if not notify:
@@ -120,6 +120,7 @@ esac
             host.wait(timeout=3)
             # A terminated Unix listener leaves a socket. Remove only this fixture's
             # socket after the process has exited, preserving the original journal.
+            (home / "fleet.sock").unlink(missing_ok=True)
             (home / "wake.sock").unlink(missing_ok=True)
             start()
 

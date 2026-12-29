@@ -1,8 +1,8 @@
-# T3 Wake
+# T3 Fleet
 
 **Implementation plan · Windows desktop companion for T3 Code · v0.1**
 
-Ask a T3 agent to run work on a named sandbox. T3 Wake brings the machine online only when the task needs it. T3 checks the destination, starts the agent, and returns the result. One Windows installation covers all mapped projects.
+Ask a T3 agent to run work on a named sandbox. T3 Fleet brings the machine online only when the task needs it. T3 checks the destination, starts the agent, and returns the result. One Windows installation covers all mapped projects.
 
 ## What it feels like
 
@@ -16,7 +16,7 @@ Before onboarding, the answer is **Setup required**. Explain the missing steps a
 
 ## Decisions
 
-- Product **T3 Wake**, repository slug `t3wake`. A personal application independent of provider names.
+- Product **T3 Fleet**, repository slug `t3fleet`. A personal application independent of provider names.
 - Run on the Windows host as the Windows user owning both CLI sessions. One per-user tray process, optional launch at sign-in, no admin requirement. Close hides the window. Quit exits without stopping a VM.
 - Develop and test Windows packaging here in this T3 project on the Windows host.
 - The initiating T3 agent on the Windows host owns permissions, native calls and task IDs. The companion handles power and policy. Don't assume transitive links or access to the initiator's tools from a sandbox. See [T3 remote access](https://t3.codes/docs/remote-access).
@@ -29,9 +29,9 @@ Windows · signed-in user
   T3 Code agent + shared ensure_ready workflow
     ├─ Native T3 tools ─→ Linked T3 server ─→ Remote agent
     │  check link, verify project, delegate and get result
-    └─ MCP over stdio ─→ t3wake-mcp.exe
+    └─ MCP over stdio ─→ t3fleet-mcp.exe
                              │ user-only Windows named pipe
-                         t3wake.exe · tray + Rust coordinator
+                         t3fleet.exe · tray + Rust coordinator
                              ├─ registry, policy, deadlines, shared wakes
                              ├─ Ubuntu WSL CLI ─→ InstaBox
                              └─ Windows CLI ─→ Boat
@@ -48,7 +48,7 @@ Rust keeps cancellation, operations, timeouts, subprocesses and OS integration i
 | crates/providers | CLI invocation, parsing and error classification |
 | crates/local | SQLite via rusqlite in local app data, migrations, recovery, protocol, current-user Windows named pipe rejecting remote clients |
 | apps/mcp | [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk), stdio negotiation, validation and structured results |
-| skills/t3wake | Native T3 preflight, readiness and delegation |
+| skills/t3fleet | Native T3 preflight, readiness and delegation |
 | tests/fixtures | Sanitized CLI and T3 transcripts, simulated clocks and failures |
 | Diagnostics | Redacted rotating tracing logs with request IDs, transitions, outcomes and timing. Exclude secrets, prompts and raw CLI output |
 | Delivery | Cargo, Vitest, Linux portable CI, Windows integration CI and Tauri NSIS installer |

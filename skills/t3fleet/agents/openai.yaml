@@ -1,0 +1,4 @@
+interface:
+  display_name: "T3 Fleet"
+  short_description: "Prepare mapped T3 sandboxes for confirmed remote work"
+  default_prompt: "Use $t3fleet to check the requested remote destination and prepare it only for actual work."

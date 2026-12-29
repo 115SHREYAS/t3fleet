@@ -2,11 +2,35 @@
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, sync::Mutex};
-use t3wake_core::{Call, Reason, Reply, State, Store};
+use t3fleet_core::{Call, Reason, Reply, State, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub struct Database(Mutex<Connection>);
 impl Database {
+    /// Called with the coordinator listener held. Take a consistent snapshot, including
+    /// committed WAL entries, without moving or modifying the previous registry.
+    pub fn open_registry(dir: &Path, previous: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = dir.join("fleet.sqlite");
+        let legacy = previous.join("wake.sqlite");
+        if !path.try_exists()? && legacy.try_exists()? {
+            let source =
+                Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            if source.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? != 1 {
+                return Err("unsupported previous registry version".into());
+            }
+            let old = Self(Mutex::new(source));
+            old.load().map_err(|_| "cannot read previous registry")?;
+            let staged = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+            let target = staged.to_str().ok_or("invalid registry path")?;
+            old.0
+                .into_inner()
+                .map_err(|_| "registry locked")?
+                .execute("VACUUM INTO ?1", [target])?;
+            staged.persist_noclobber(&path)?;
+        }
+        Ok(Self::open(&path)?)
+    }
+
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
@@ -76,7 +100,7 @@ async fn receive<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
 }
 async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
-    core: &std::sync::Arc<t3wake_core::Coordinator>,
+    core: &std::sync::Arc<t3fleet_core::Coordinator>,
 ) -> io::Result<()> {
     let frame = receive::<_, Call>(&mut stream).await?;
     let reply = if frame.version == VERSION {
@@ -110,6 +134,31 @@ mod tests {
         w.write_u32(u32::MAX).await.unwrap();
         assert!(receive::<_, Call>(&mut r).await.is_err());
     }
+    #[test]
+    fn imports_previous_registry_once_including_wal_entries() {
+        let previous = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let old = Database::open(&previous.path().join("wake.sqlite")).unwrap();
+        let mut snapshot = State::defaults();
+        snapshot.paused = true;
+        old.save(&snapshot).unwrap();
+        let open = || Database::open_registry(dir.path(), previous.path()).unwrap();
+        let db = open();
+        assert!(db.load().unwrap().paused);
+        db.save(&State::defaults()).unwrap();
+        drop(db);
+        assert!(!open().load().unwrap().paused);
+        assert!(old.load().unwrap().paused);
+    }
+
+    #[test]
+    fn invalid_previous_registry_does_not_create_an_empty_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("wake.sqlite"), b"broken").unwrap();
+        assert!(Database::open_registry(tmp.path(), tmp.path()).is_err());
+        assert!(!tmp.path().join("fleet.sqlite").exists());
+    }
+
     #[test]
     fn rollback_on_bad_state_and_forward_schema() {
         let tmp = tempfile::tempdir().unwrap();

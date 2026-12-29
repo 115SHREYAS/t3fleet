@@ -1,8 +1,8 @@
 //! A separately launched, local-only coordinator for an authorized always-on host.
 use std::{path::PathBuf, sync::Arc};
-use t3wake_core::Coordinator;
-use t3wake_local::Database;
-use t3wake_providers::Cli;
+use t3fleet_core::Coordinator;
+use t3fleet_local::Database;
+use t3fleet_providers::Cli;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -14,10 +14,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("host directory must be absolute".into());
     }
     #[cfg(unix)]
-    let listener = t3wake_local::socket::Listener::bind(&dir)?;
+    let listener = t3fleet_local::socket::Listener::bind(&dir)?;
     #[cfg(windows)]
-    let listener = t3wake_local::pipe::Listener::bind()?;
-    let db = Database::open(&dir.join("wake.sqlite"))?;
+    let listener = t3fleet_local::pipe::Listener::bind()?;
+    let db = Database::open_registry(&dir, &dir)?;
     let core = Coordinator::open(Arc::new(db), Arc::new(Cli))?;
     // Explicit first-run import only. Subsequent boots use durable state, including uncertain wakes.
     let registry = dir.join("bootstrap.json");
@@ -25,8 +25,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Import {
-            machines: Vec<t3wake_core::Machine>,
-            mappings: Vec<t3wake_core::Mapping>,
+            machines: Vec<t3fleet_core::Machine>,
+            mappings: Vec<t3fleet_core::Mapping>,
         }
         let import: Import = serde_json::from_slice(&std::fs::read(&registry)?)?;
         for mut machine in import.machines {
@@ -36,7 +36,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
-            machine.cli = t3wake_providers::trusted_cli(machine.key.provider, &machine.cli)?;
+            machine.cli = t3fleet_providers::trusted_cli(machine.key.provider, &machine.cli)?;
             core.save_machine(machine)?;
         }
         for mapping in import.mappings {

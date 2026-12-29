@@ -4,7 +4,7 @@ use rmcp::{
     model::{CallToolResult, ServerCapabilities, ServerInfo},
     tool, tool_handler, tool_router,
 };
-use t3wake_core::{Call, Filter, Reason, Reply, Request};
+use t3fleet_core::{Call, Filter, Reason, Reply, Request};
 
 #[derive(Clone)]
 struct Bridge {
@@ -12,10 +12,10 @@ struct Bridge {
 }
 async fn forward(call: Call) -> Result<CallToolResult, rmcp::ErrorData> {
     #[cfg(windows)]
-    let result = t3wake_local::pipe::call(call).await;
+    let result = t3fleet_local::pipe::call(call).await;
     #[cfg(unix)]
-    let result = match std::env::var_os("T3WAKE_SOCKET_DIR") {
-        Some(dir) => t3wake_local::socket::call(std::path::Path::new(&dir), call).await,
+    let result = match std::env::var_os("T3FLEET_SOCKET_DIR") {
+        Some(dir) => t3fleet_local::socket::call(std::path::Path::new(&dir), call).await,
         None => Err(std::io::ErrorKind::NotFound.into()),
     };
     let reply = result.unwrap_or(Reply::Blocked(Reason::LocalUnavailable));
@@ -24,7 +24,7 @@ async fn forward(call: Call) -> Result<CallToolResult, rmcp::ErrorData> {
 #[tool_router]
 impl Bridge {
     #[tool(
-        description = "Read cached T3 Wake mappings, machine setup and policy. Never contacts a sandbox."
+        description = "Read cached T3 Fleet mappings, machine setup and policy. Never contacts a sandbox."
     )]
     async fn sandbox_list(
         &self,

@@ -38,7 +38,7 @@ export function setup(m: Machine){
 export const powerLabels = {running:'Running',starting:'Starting',auto_paused:'Auto-paused',snapshot:'Stopped with snapshot',
   stopped:'Stopped',cooldown:'Cooling down',unknown:'Unknown'}
 export function describe(error:unknown):string {
-  if(typeof error!=='string')return 'Could not read local state. Check that T3 Wake is running.'
+  if(typeof error!=='string')return 'Could not read local state. Check that T3 Fleet is running.'
   const messages:Record<string,string>={
     busy:'A request is in progress. Wait for it to finish.',missing_cli:'Check the signed-in CLI path and Ubuntu installation.',
     signed_out:'Sign in to the provider CLI, then test again.',invalid_metadata:'Provider metadata was incomplete or unfamiliar. Check the CLI version.',

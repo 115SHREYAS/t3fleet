@@ -1,5 +1,5 @@
 [package]
-name = "t3wake"
+name = "t3fleet"
 version.workspace = true
 edition.workspace = true
 
@@ -8,9 +8,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 uuid.workspace = true
-t3wake-core.workspace = true
-t3wake-providers.workspace = true
-t3wake-local.workspace = true
+t3fleet-core.workspace = true
+t3fleet-providers.workspace = true
+t3fleet-local.workspace = true
 tracing.workspace = true
 tracing-subscriber = "0.3"
 tracing-appender = "0.2"

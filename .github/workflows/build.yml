@@ -1,4 +1,4 @@
-name: Build T3 Wake
+name: Build T3 Fleet
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -32,6 +32,6 @@ jobs:
       - run: ./scripts/installer-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: t3wake-windows-x64
+          name: t3fleet-windows-x64
           path: artifacts/
           if-no-files-found: error

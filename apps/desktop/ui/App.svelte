@@ -59,7 +59,7 @@
 </script>
 
 <header>
-  <div class="mark"><img src={icon} alt=""/> T3 Wake</div>
+  <div class="mark"><img src={icon} alt=""/> T3 Fleet</div>
   <nav>{#each pages as p}
     <button class={{chosen:page===p.name}} onclick={()=>page=p.name}><p.icon size={17}/>{p.name}</button>
   {/each}</nav>
@@ -140,7 +140,7 @@
         <small>Request {t.id}</small><small>Operation {t.operation}</small>
         {#if active(t)}<button class="outline" onclick={()=>execute(()=>invoke('detach',{requestId:t.id}))}>Cancel request</button>{/if}
       </div>
-    {:else}<p class="empty">No requests yet. Opening T3 Wake never contacts a sandbox.</p>{/each}
+    {:else}<p class="empty">No requests yet. Opening T3 Fleet never contacts a sandbox.</p>{/each}
   {/if}
 </main>
 <dialog bind:this={dialog} onclose={()=>{editor='';error='';message=''}}>
@@ -148,8 +148,8 @@
     <button aria-label="Close" onclick={()=>dialog.close()}><X size={18}/></button></div>
   {#if editor==='settings'}
     <label class="check"><input type="checkbox" checked={startup} onchange={()=>execute(async()=>startup=await signIn(!startup))}/> Launch at Windows sign-in</label>
-    <p>Closing this window keeps T3 Wake in the tray. Quit from the tray to exit. Quitting leaves machines running.</p>
-    <h3>Agent integration</h3><p>Register the installed t3wake-mcp.exe at T3 environment scope and install the bundled t3wake skill. T3 verifies the link, workspace and revision before work.</p>
+    <p>Closing this window keeps T3 Fleet in the tray. Quit from the tray to exit. Quitting leaves machines running.</p>
+    <h3>Agent integration</h3><p>Register the installed t3fleet-mcp.exe at T3 environment scope and install the bundled t3fleet skill. T3 verifies the link, workspace and revision before work.</p>
   {:else if editor==='remove'}
     <p>Remove {map.project} from {map.machine}? Files on both machines will stay in place.</p>
     <button class="primary" onclick={()=>execute(()=>invoke('mapping',{value:map,remove:true}),true)}>Remove mapping</button>

@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
-use t3wake_core::{Coordinator, Key, Machine, Mapping, Observation, Reason, State};
-use t3wake_local::{Database, pipe::Listener};
-use t3wake_providers::{Cli, trusted_cli};
+use t3fleet_core::{Coordinator, Key, Machine, Mapping, Observation, Reason, State};
+use t3fleet_local::{Database, pipe::Listener};
+use t3fleet_providers::{Cli, trusted_cli};
 use tauri::{
     AppHandle, Manager, WindowEvent,
     menu::{Menu, MenuItem},
@@ -83,7 +83,7 @@ fn menu(app: &AppHandle, s: &State) -> tauri::Result<Menu<tauri::Wry>> {
     let item = |id: &str, label: &str| -> tauri::Result<()> {
         menu.append(&MenuItem::with_id(app, id, label, true, None::<&str>)?)
     };
-    item("open", "Open T3 Wake")?;
+    item("open", "Open T3 Fleet")?;
     for (i, e) in s.machines.iter().enumerate() {
         let active = s
             .journal
@@ -96,7 +96,7 @@ fn menu(app: &AppHandle, s: &State) -> tauri::Result<Menu<tauri::Wry>> {
             format!(
                 "{:?} · {} min ago",
                 o.power,
-                t3wake_core::now().saturating_sub(o.at) / 60
+                t3fleet_core::now().saturating_sub(o.at) / 60
             )
         } else if e.machine.ready() {
             "No observation".into()
@@ -116,7 +116,7 @@ fn menu(app: &AppHandle, s: &State) -> tauri::Result<Menu<tauri::Wry>> {
             "Pause automatic wakes"
         },
     )?;
-    item("quit", "Quit T3 Wake")?;
+    item("quit", "Quit T3 Fleet")?;
     Ok(menu)
 }
 
@@ -148,7 +148,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::create_dir_all(&dir)?;
             let log = tracing_appender::rolling::Builder::new()
                 .rotation(tracing_appender::rolling::Rotation::DAILY)
-                .filename_prefix("wake")
+                .filename_prefix("fleet")
                 .max_log_files(5)
                 .build(dir.join("logs"))?;
             tracing_subscriber::fmt()
@@ -157,7 +157,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_target(false)
                 .with_max_level(tracing::Level::INFO)
                 .init();
-            let db = Database::open(&dir.join("wake.sqlite"))?;
+            let db = Database::open_registry(&dir, &dir.with_file_name("dev.t3wake.desktop"))?;
             let core = Coordinator::open(Arc::new(db), Arc::new(Cli))?;
             app.manage(core.clone());
             let handle = app.handle().clone();
@@ -169,9 +169,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
             let initial = menu(app.handle(), &core.snapshot()?)?;
-            let tray = TrayIconBuilder::with_id("wake")
+            let tray = TrayIconBuilder::with_id("fleet")
                 .icon(app.default_window_icon().ok_or("missing app icon")?.clone())
-                .tooltip("T3 Wake")
+                .tooltip("T3 Fleet")
                 .menu(&initial)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "quit" => app.exit(0),
@@ -192,7 +192,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let Ok(s) = core.snapshot() else { continue };
-                    let minute = t3wake_core::now() / 60;
+                    let minute = t3fleet_core::now() / 60;
                     let fingerprint = serde_json::to_vec(&s).unwrap_or_default();
                     if previous == fingerprint && last_minute == minute {
                         continue;
@@ -202,7 +202,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let approvals = s
                         .journal
                         .iter()
-                        .filter(|t| t.phase == t3wake_core::Phase::Approval)
+                        .filter(|t| t.phase == t3fleet_core::Phase::Approval)
                         .map(|t| t.operation)
                         .collect::<Vec<_>>();
                     if approvals.iter().any(|op| !pending.contains(op)) {

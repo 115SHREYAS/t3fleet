@@ -3357,14 +3357,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "t3wake"
+name = "t3fleet"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "t3wake-core",
- "t3wake-local",
- "t3wake-providers",
+ "t3fleet-core",
+ "t3fleet-local",
+ "t3fleet-providers",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -3377,7 +3377,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "t3wake-core"
+name = "t3fleet-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3391,14 +3391,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "t3wake-local"
+name = "t3fleet-local"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "rusqlite",
  "serde",
  "serde_json",
- "t3wake-core",
+ "t3fleet-core",
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
@@ -3407,7 +3407,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "t3wake-mcp"
+name = "t3fleet-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3415,21 +3415,21 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "t3wake-core",
- "t3wake-local",
+ "t3fleet-core",
+ "t3fleet-local",
  "tempfile",
  "tokio",
  "uuid",
 ]
 
 [[package]]
-name = "t3wake-providers"
+name = "t3fleet-providers"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "serde",
  "serde_json",
- "t3wake-core",
+ "t3fleet-core",
  "time",
  "tokio",
  "uuid",

@@ -3,7 +3,7 @@
 Use a sign-in user's tray utility as the reference point. A list of machines and a selected machine's details keep decisions close to the relevant computer. Separate power, caller-reported T3 history, and setup evidence.
 
 ```text
-Wake mark   Machines   Projects   Activity        Pause    Settings
+Fleet mark   Machines   Projects   Activity        Pause    Settings
 -------------------------------------------------------------------
 Machines       +       build-box                     Edit setup
 [build-box    ]      Power         T3 last seen         Setup

@@ -1,20 +1,28 @@
 <img src="apps/desktop/icons/icon.png" width="60" height="60" alt="">
 
-# T3 Wake
+# T3 Fleet
 
-T3 Wake is a Windows tray companion for explicit T3 Code work on named machines. The Windows app shares one coordinator across projects. The initiating T3 agent owns access checks, source verification, delegation and results.
+T3 Fleet is a Windows tray companion for managing ephemeral sandboxes in T3 Code. Map projects to InstaBox and Boat machines and wake them on demand. The Windows app shares one coordinator across projects. The initiating T3 agent owns access checks, source verification, delegation and results.
 
 **Developer preview.** The two default machines start disabled with no resource IDs. Opening the window, checking the tray or calling `sandbox_list` reads local data. Enabling a machine and testing the provider use the signed-in CLI. A live T3 connection can itself wake a sandbox. See the [milestone checklist](docs/milestones.md) for actual build evidence and outstanding checks.
 
 ## Windows setup
 
-1. Install for the current Windows user or keep `t3wake.exe`, `t3wake-mcp.exe` and the supplied `WebView2Loader.dll` together. WebView2 is required. Smart App Control blocked the unsigned preview on the Windows test host. See the [release checks](docs/milestones.md) before installing.
+1. Install for the current Windows user or keep `t3fleet.exe`, `t3fleet-mcp.exe` and the supplied `WebView2Loader.dll` together. WebView2 is required. Smart App Control blocked the unsigned preview on the Windows test host. See the [release checks](docs/milestones.md) before installing.
 2. Open Machines and enter your own resource ID in setup. InstaBox uses Ubuntu and an absolute `/home/<user>/.local/bin/instabox` path. Boat uses `%USERPROFILE%\.ascii\bin\boat.exe`. The provider connection check resolves the account and resource identifiers. Do not put tokens or secrets in fields.
 3. Separately verify the remote T3 service, environment ID, link, login and address after resume. Confirm only the checks you have performed. An enabled machine requests approval by default. Automatic mode grants wake access to all local callers able to reach the bridge. Boat snapshot resume is a separate paid-use choice.
-4. Map the origin environment ID, local project ID, remote project ID and exact absolute remote path. Choose Git checkout or source copy. Changing the resource, account or destination invalidates existing mappings. T3 Wake does not copy files or alter repositories.
-5. When authorized, register the absolute installed path of `t3wake-mcp.exe` as a stdio server named `t3wake` at T3 environment scope using `t3_mcp_server_update`. Use no arguments or credentials. Install [the shared skill](skills/t3wake/SKILL.md) and its agents directory under the originating runtime's user skills directory. Verify tool and skill visibility in two unrelated projects. Avoid overlapping wake owners with an existing preflight.
+4. Map the origin environment ID, local project ID, remote project ID and exact absolute remote path. Choose Git checkout or source copy. Changing the resource, account or destination invalidates existing mappings. T3 Fleet does not copy files or alter repositories.
+5. When authorized, register the absolute installed path of `t3fleet-mcp.exe` as a stdio server named `t3fleet` at T3 environment scope using `t3_mcp_server_update`. Use no arguments or credentials. Install [the shared skill](skills/t3fleet/SKILL.md) and its agents directory under the originating runtime's user skills directory. Verify tool and skill visibility in two unrelated projects. Avoid overlapping wake owners with an existing preflight.
 
-Closing the window hides it. Quit from the tray to exit the coordinator. Neither action stops a VM. A later MCP call can launch the coordinator in the background. Registry and redacted logs live under the Windows user's local app data directory for `dev.t3wake.desktop`. The journal retains 256 tickets. Preserve it during recovery. A missed acknowledgement remains uncertain until a fresh provider observation confirms running. Reconcile T3 task IDs with the initiating agent before repeating work.
+Closing the window hides it. Quit from the tray to exit the coordinator. Neither action stops a VM. A later MCP call can launch the coordinator in the background. Registry and redacted logs live under the Windows user's local app data directory for `dev.t3fleet.desktop`. The journal retains 256 tickets. Preserve it during recovery. A missed acknowledgement remains uncertain until a fresh provider observation confirms running. Reconcile T3 task IDs with the initiating agent before repeating work.
+
+## Moving from T3 Wake
+
+Quit the earlier app from its tray menu before launching T3 Fleet. Closing its window leaves it running. Disable the earlier sign-in entry if you used it. Install T3 Fleet separately, then re-enable launch at sign-in in Fleet if desired.
+
+On first launch, Fleet copies the previous registry into `dev.t3fleet.desktop/fleet.sqlite` under local app data. The copy includes machine settings, automatic wake permissions, mappings and outstanding requests. The earlier database stays in place. Changes made in either version after migration do not sync. Review the imported settings before connecting agents. Keep the old files until you have verified the new setup.
+
+Replace the previous MCP registration and skill with `t3fleet` as described above. For a headless host, stop the old coordinator, reuse its private state directory and set `T3FLEET_SOCKET_DIR` for Linux clients. Fleet reserves the earlier endpoint to prevent simultaneous coordination. The MCP tools remain `sandbox_list` and `sandbox_prepare`.
 
 ## Build
 
@@ -43,4 +51,4 @@ The bridge test uses two real MCP processes, an isolated home directory and a si
 
 - [Dispatch module](optional/dispatch.mjs) provides opt-in pre-dispatch callbacks for a trusted host. The installed T3 tool surface has no confirmed pre-dispatch hook. No transparent interception or proxy is installed.
 - [Watchdog module](optional/watchdog.mjs) evaluates timestamped activity and timer observations, then requests review after an uninterrupted grace period. It has no power command or remote deployment.
-- `t3wake --headless <private-absolute-directory>` starts a separate local coordinator for a dedicated authorized host. It requires its own sessions, T3 links and registry. On Windows it shares the per-user pipe namespace with the tray, so use one mode at a time. Linux uses a private mode-0700 directory and `T3WAKE_SOCKET_DIR` for its local bridge. No network listener is exposed. A first-run `bootstrap.json` may contain `machines` and `mappings` matching the Rust model. Only completed, explicitly automatic machines are accepted. Do not run two independent coordinators for the same physical machine.
+- `t3fleet --headless <private-absolute-directory>` starts a separate local coordinator for a dedicated authorized host. It requires its own sessions, T3 links and registry. On Windows it shares the per-user pipe namespace with the tray, so use one mode at a time. Linux uses a private mode-0700 directory and `T3FLEET_SOCKET_DIR` for its local bridge. No network listener is exposed. A first-run `bootstrap.json` may contain `machines` and `mappings` matching the Rust model. Only completed, explicitly automatic machines are accepted. Do not run two independent coordinators for the same physical machine.
