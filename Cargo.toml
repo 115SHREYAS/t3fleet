@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/providers"]
+members = ["crates/core", "crates/providers", "crates/local"]
 resolver = "2"
 
 [workspace.package]
@@ -9,6 +9,7 @@ edition = "2024"
 [workspace.dependencies]
 t3wake-core = { path = "crates/core" }
 t3wake-providers = { path = "crates/providers" }
+t3wake-local = { path = "crates/local" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full", "test-util"] }
