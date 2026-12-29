@@ -1,6 +1,6 @@
 use crate::Database;
 use rusqlite::{Connection, OptionalExtension, params};
-use t3fleet_core::{BudgetEvent, Change, Reason, Run, RunBudget, RunOwner};
+use t3fleet_core::{BudgetEvent, Change, Reason, Run, RunActivity, RunBudget, RunOwner};
 use uuid::Uuid;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
@@ -30,6 +30,7 @@ fn storage<T>(_: T) -> Reason {
 fn claim(id: Uuid, event: &BudgetEvent) -> Option<String> {
     match event {
         BudgetEvent::Reserve(_) => Some(id.to_string()),
+        BudgetEvent::Bind(key) => Some(serde_json::to_string(key).unwrap()),
         _ => None,
     }
 }
@@ -112,6 +113,22 @@ impl Database {
     pub fn inspect_run(&self, owner: &RunOwner) -> Result<Run, Reason> {
         let db = self.0.lock().map_err(storage)?;
         scoped(&db, owner)
+    }
+
+    /// Local Activity view. A single SQLite read snapshot covers all runs.
+    pub fn run_activity(&self, now: u64) -> Result<Vec<RunActivity>, Reason> {
+        let db = self.0.lock().map_err(storage)?;
+        let mut stmt = db
+            .prepare("SELECT run_id FROM run_budgets ORDER BY opened_at DESC, run_id")
+            .map_err(storage)?;
+        let mut rows = stmt.query([]).map_err(storage)?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next().map_err(storage)? {
+            let id =
+                Uuid::parse_str(&row.get::<_, String>(0).map_err(storage)?).map_err(storage)?;
+            runs.push(lookup(&db, id)?.ok_or(Reason::Storage)?.activity(now));
+        }
+        Ok(runs)
     }
 
     /// The same immediate transaction guards replay, run-wide admission and

@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 use t3fleet_core::{
-    Coordinator, Key, Lease, LeaseOwner, Machine, Mapping, Observation, Reason, State,
+    Coordinator, Key, Lease, LeaseOwner, Machine, Mapping, Observation, Reason, RunActivity, State,
 };
 use t3fleet_local::{Database, pipe::Listener};
 use t3fleet_providers::{Cli, trusted_cli};
@@ -20,6 +20,10 @@ fn cached(core: Core<'_>) -> Result<State, Reason> {
 #[tauri::command]
 fn outstanding_leases(core: Core<'_>) -> Result<Vec<Lease>, Reason> {
     core.outstanding_leases()
+}
+#[tauri::command]
+fn run_activity(core: Core<'_>) -> Result<Vec<RunActivity>, Reason> {
+    core.run_activity()
 }
 #[tauri::command]
 fn release_lease(core: Core<'_>, owner: LeaseOwner) -> Result<(), Reason> {
@@ -146,6 +150,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .invoke_handler(tauri::generate_handler![
             cached,
             outstanding_leases,
+            run_activity,
             release_lease,
             pause,
             mapping,

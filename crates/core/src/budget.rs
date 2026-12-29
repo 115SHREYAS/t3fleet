@@ -1,8 +1,10 @@
 //! One reservation per temporary resource, independent of job and wake counts.
 //! Times are Unix seconds. Callers must durably commit a fresh Issue before acting.
-use crate::{Kind, Reason, valid_id};
+mod usage;
+use crate::{Key, Kind, Reason, valid_id};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+pub use usage::*;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +62,12 @@ pub enum BudgetEvent {
     Cancel,
     /// Positive evidence that the issued attempt is over and incurred no liability.
     ConfirmUnused,
+    /// Bind one immutable provider identity after a successful or reconciled attempt.
+    Bind(Key),
+    Observe {
+        key: Key,
+        report: Report,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,27 +80,16 @@ pub enum Change {
 #[derive(Debug)]
 struct Reservation {
     request: ReservationRequest,
-    reserved_at: u64,
+    usage: Usage,
     issued_at: Option<u64>,
     unused: bool,
-}
-
-impl Reservation {
-    fn commitment(&self, now: u64) -> (u128, bool) {
-        let duration = u64::from(self.request.duration_secs);
-        let elapsed = self.issued_at.map_or(0, |at| now.saturating_sub(at));
-        let rate = self.request.rate.as_ref().unwrap(); // checked at admission
-        (
-            rate.cost(duration.max(elapsed)),
-            self.issued_at.is_some_and(|at| now < at) || elapsed >= duration,
-        )
-    }
 }
 
 #[derive(Debug)]
 pub struct Run {
     budget: RunBudget,
     opened_at: u64,
+    last_recorded: u64,
     reservations: BTreeMap<Uuid, Reservation>,
 }
 
@@ -117,6 +114,7 @@ impl Run {
         Ok(Self {
             budget,
             opened_at: now,
+            last_recorded: now,
             reservations: BTreeMap::new(),
         })
     }
@@ -132,37 +130,56 @@ impl Run {
     /// Check existing exposure before either reserving or issuing. Expiry never
     /// releases capacity or money, and a rejected proposal is not an overrun.
     fn check(&self, now: u64, duration: u32, additional: Option<u128>) -> Result<(), Reason> {
-        let mut active = 0;
-        let mut committed = 0u128;
-        for r in self.reservations.values().filter(|r| !r.unused) {
-            let (amount, review) = r.commitment(now);
-            if review || now < r.reserved_at {
-                return Err(Reason::BudgetReview);
-            }
-            active += 1;
-            committed = committed.saturating_add(amount);
-        }
-        let limit = u128::from(self.budget.limit.micros);
-        if committed > limit || now < self.opened_at {
+        let run = self.activity(now);
+        if run.review.is_some() {
             return Err(Reason::BudgetReview);
         }
         if self.deadline().saturating_sub(now) < duration.into() {
             return Err(Reason::Deadline);
         }
         if let Some(extra) = additional {
-            if active >= self.budget.max_resources {
+            if run.occupied >= run.max_resources {
                 return Err(Reason::Capacity);
             }
-            if extra > limit - committed {
+            if extra > run.limit_micros - run.cost.committed() {
                 return Err(Reason::BudgetExceeded);
             }
         }
         Ok(())
     }
 
+    /// Check remaining time on an existing resource without charging a second
+    /// reservation. Later placement must check in the lease write transaction.
+    pub fn check_placement(&self, id: Uuid, duration: u32, now: u64) -> Result<&Key, Reason> {
+        if duration == 0 {
+            return Err(Reason::InvalidInput);
+        }
+        self.check(now, duration, None)?;
+        let r = self.reservations.get(&id).ok_or(Reason::InvalidInput)?;
+        let key = r
+            .usage
+            .key
+            .as_ref()
+            .filter(|_| r.usage.ended_at.is_none())
+            .ok_or(Reason::InvalidInput)?;
+        let expires = r.issued_at.unwrap() + u64::from(r.request.duration_secs);
+        if expires.saturating_sub(now) < duration.into() {
+            return Err(Reason::Deadline);
+        }
+        Ok(key)
+    }
+
     /// Apply to a private copy under the ledger write transaction. Only a
     /// committed Change::Applied for Issue authorizes one new attempt.
     pub fn apply(&mut self, id: Uuid, event: BudgetEvent, now: u64) -> Result<Change, Reason> {
+        let change = self.update(id, event, now)?;
+        if change == Change::Applied {
+            self.last_recorded = self.last_recorded.max(now);
+        }
+        Ok(change)
+    }
+
+    fn update(&mut self, id: Uuid, event: BudgetEvent, now: u64) -> Result<Change, Reason> {
         use BudgetEvent::*;
         if id.is_nil() {
             return Err(Reason::InvalidInput);
@@ -192,7 +209,7 @@ impl Run {
                 id,
                 Reservation {
                     request,
-                    reserved_at: now,
+                    usage: Usage::default(),
                     issued_at: None,
                     unused: false,
                 },
@@ -203,13 +220,47 @@ impl Run {
         match event {
             Issue if r.issued_at.is_some() => return Ok(Change::Replay),
             Cancel if r.issued_at.is_some() => return Err(Reason::IdConflict),
-            ConfirmUnused if r.issued_at.is_none() => return Err(Reason::IdConflict),
+            ConfirmUnused if r.issued_at.is_none() || r.usage.key.is_some() => {
+                return Err(Reason::IdConflict);
+            }
             ConfirmUnused | Cancel if r.unused => return Ok(Change::Replay),
             Issue if !r.unused => {
                 self.check(now, r.request.duration_secs, None)?;
                 self.reservations.get_mut(&id).unwrap().issued_at = Some(now);
             }
             ConfirmUnused | Cancel => self.reservations.get_mut(&id).unwrap().unused = true,
+            Bind(key) if !r.unused && r.issued_at.is_some() => {
+                if r.usage.key.as_ref() == Some(&key) {
+                    return Ok(Change::Replay);
+                }
+                if key.provider != r.request.provider
+                    || key.account != r.request.account
+                    || !valid_id(&key.resource)
+                {
+                    return Err(Reason::IdentityMismatch);
+                }
+                if r.usage.key.is_some()
+                    || self
+                        .reservations
+                        .values()
+                        .any(|r| r.usage.key.as_ref() == Some(&key))
+                {
+                    return Err(Reason::IdConflict);
+                }
+                self.reservations.get_mut(&id).unwrap().usage.key = Some(key);
+            }
+            Observe { key, report } => {
+                if r.usage.key.as_ref() != Some(&key) {
+                    return Err(Reason::IdentityMismatch);
+                }
+                let r = self.reservations.get_mut(&id).unwrap();
+                return r.usage.record(
+                    r.issued_at.unwrap(),
+                    now,
+                    r.request.rate.as_ref().unwrap(),
+                    report,
+                );
+            }
             _ => return Err(Reason::IdConflict),
         }
         Ok(Change::Applied)

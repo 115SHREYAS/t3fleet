@@ -1,6 +1,7 @@
 use std::sync::{Arc, Barrier};
 use t3fleet_core::{
-    BudgetEvent::*, Change::*, Kind, Money, Rate, Reason, ReservationRequest, RunBudget, RunOwner,
+    AllocationState, BudgetEvent::*, Change::*, Cost, Key, Kind, Money, Rate, Reason, Report,
+    ReservationRequest, Review, RunBudget, RunOwner,
 };
 use t3fleet_local::Database;
 use uuid::Uuid;
@@ -110,4 +111,255 @@ fn scopes_claims_and_failed_writes_survive_restart() {
     sql.execute_batch("DROP TRIGGER fail;").unwrap();
     let db = Database::open(&path).unwrap();
     assert_eq!(db.record_run(&owner, id, Issue, 31), Ok(Applied));
+}
+
+fn key(resource: &str) -> Key {
+    Key {
+        provider: Kind::Boat,
+        account: "account".into(),
+        resource: resource.into(),
+    }
+}
+
+fn interval(start: u64, end: u64, billable: bool) -> Report {
+    Report::Interval {
+        start,
+        end,
+        billable,
+    }
+}
+
+fn bill(revision: u64, micros: u64, final_bill: bool) -> Report {
+    Report::Bill {
+        revision,
+        total: usd(micros),
+        final_bill,
+    }
+}
+
+#[test]
+fn shared_jobs_use_one_allocation_and_reconcile_missing_seconds_even_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = budget().owner;
+    let id = Uuid::from_u128(1);
+    let box_id = key("box-1");
+    assert_eq!(db.open_run(budget(), 10), Ok(Applied));
+    assert_eq!(
+        db.record_run(&owner, id, Reserve(request(120)), 10),
+        Ok(Applied)
+    );
+    assert_eq!(db.record_run(&owner, id, Issue, 20), Ok(Applied));
+    // Simulate one create. A lost acknowledgement must be reconciled by ID.
+    assert_eq!(
+        db.record_run(&owner, id, Bind(box_id.clone()), 21),
+        Ok(Applied)
+    );
+    let run = db.inspect_run(&owner).unwrap();
+    assert_eq!(run.check_placement(id, 50, 25), Ok(&box_id));
+    assert_eq!(run.check_placement(id, 80, 40), Ok(&box_id));
+    assert_eq!(run.check_placement(id, 101, 40), Err(Reason::Deadline));
+
+    let record = |db: &Database, report, now| {
+        db.record_run(
+            &owner,
+            id,
+            Observe {
+                key: box_id.clone(),
+                report,
+            },
+            now,
+        )
+    };
+    assert_eq!(record(&db, interval(20, 50, true), 50), Ok(Applied));
+    assert_eq!(record(&db, interval(30, 60, true), 60), Ok(Applied));
+    assert_eq!(record(&db, interval(30, 60, true), 60), Ok(Replay));
+    assert_eq!(
+        record(&db, interval(50, 70, false), 70),
+        Err(Reason::IdConflict)
+    );
+    assert_eq!(record(&db, interval(70, 90, true), 90), Ok(Applied));
+    assert_eq!(
+        record(&db, bill(1, 10, true), 90),
+        Err(Reason::InvalidInput)
+    );
+    assert_eq!(
+        record(&db, Report::End { at: 89 }, 90),
+        Err(Reason::InvalidInput)
+    );
+    assert_eq!(record(&db, Report::End { at: 100 }, 100), Ok(Applied));
+    assert_eq!(
+        db.record_run(&owner, id, ConfirmUnused, 100),
+        Err(Reason::IdConflict)
+    );
+    let run = db.inspect_run(&owner).unwrap();
+    assert!(run.check_placement(id, 1, 100).is_err());
+    let activity = run.activity(100);
+    assert_eq!(activity.occupied, 0);
+    assert_eq!(activity.reservations[0].runtime_secs, 60);
+    assert_eq!(activity.reservations[0].unknown_secs, 20);
+    assert_eq!(
+        activity.cost,
+        Cost {
+            estimated: 10,
+            confirmed: 0,
+            outstanding: 20
+        }
+    );
+    drop(db);
+
+    let db = Database::open(&path).unwrap();
+    assert_eq!(record(&db, interval(90, 100, false), 110), Ok(Applied));
+    assert_eq!(record(&db, interval(60, 70, true), 110), Ok(Applied));
+    assert_eq!(
+        record(&db, interval(19, 61, true), 110),
+        Err(Reason::InvalidInput)
+    );
+    let activity = db.run_activity(110).unwrap().pop().unwrap();
+    assert_eq!(activity.owner, owner);
+    assert_eq!(activity.reservations[0].runtime_secs, 70);
+    assert_eq!(activity.reservations[0].unknown_secs, 0);
+    assert_eq!(activity.cost.estimated, 20);
+    assert_eq!(activity.reservations[0].state, AllocationState::Ended);
+}
+
+#[test]
+fn partial_failure_retains_the_unknown_attempt_and_blocks_duplicate_resource_attribution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = budget().owner;
+    let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+    assert_eq!(db.open_run(budget(), 10), Ok(Applied));
+    for id in [a, b, c] {
+        assert_eq!(
+            db.record_run(&owner, id, Reserve(request(60)), 10),
+            Ok(Applied)
+        );
+    }
+    for id in [a, b] {
+        assert_eq!(db.record_run(&owner, id, Issue, 10), Ok(Applied));
+    }
+    assert_eq!(db.record_run(&owner, a, Bind(key("box")), 11), Ok(Applied));
+    assert_eq!(
+        db.record_run(&owner, b, Cancel, 11),
+        Err(Reason::IdConflict)
+    );
+    assert_eq!(db.record_run(&owner, c, Cancel, 11), Ok(Applied));
+    drop(db);
+
+    let db = Database::open(&path).unwrap();
+    let activity = db.run_activity(30).unwrap().pop().unwrap();
+    assert_eq!(activity.occupied, 2);
+    assert_eq!(activity.cost.outstanding, 20);
+    assert_eq!(activity.reservations[1].state, AllocationState::Pending);
+    assert_eq!(activity.reservations[1].unknown_secs, 20);
+    assert_eq!(
+        db.record_run(&owner, b, Bind(key("box")), 30),
+        Err(Reason::IdConflict)
+    );
+    assert_eq!(db.record_run(&owner, b, ConfirmUnused, 31), Ok(Applied));
+    assert_eq!(db.record_run(&owner, b, Issue, 32), Ok(Replay));
+    assert_eq!(
+        db.record_run(&owner, b, Bind(key("late")), 32),
+        Err(Reason::IdConflict)
+    );
+    let mut other = budget();
+    other.owner.run_id = Uuid::from_u128(12);
+    other.owner.project = "another".into();
+    let d = Uuid::from_u128(4);
+    assert_eq!(db.open_run(other.clone(), 32), Ok(Applied));
+    assert_eq!(
+        db.record_run(&other.owner, d, Reserve(request(60)), 32),
+        Ok(Applied)
+    );
+    assert_eq!(db.record_run(&other.owner, d, Issue, 32), Ok(Applied));
+    assert_eq!(
+        db.record_run(&other.owner, d, Bind(key("box")), 32),
+        Err(Reason::IdConflict)
+    );
+    let runs = db.run_activity(32).unwrap();
+    assert_eq!(runs[0].owner, other.owner);
+    assert_eq!(runs[1].cost.outstanding, 10);
+}
+
+#[test]
+fn delayed_cumulative_bills_replace_holds_and_overruns_block_all_new_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = budget().owner;
+    let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+    assert_eq!(db.open_run(budget(), 10), Ok(Applied));
+    let report = |db: &Database, report, at| {
+        db.record_run(
+            &owner,
+            a,
+            Observe {
+                key: key("box"),
+                report,
+            },
+            at,
+        )
+    };
+    for event in [Reserve(request(120)), Issue, Bind(key("box"))] {
+        assert_eq!(db.record_run(&owner, a, event, 10), Ok(Applied));
+    }
+    assert_eq!(report(&db, interval(10, 40, true), 40), Ok(Applied));
+    assert_eq!(report(&db, Report::End { at: 40 }, 40), Ok(Applied));
+    assert_eq!(report(&db, bill(2, 8, false), 50), Ok(Applied));
+    assert_eq!(report(&db, bill(2, 8, false), 51), Ok(Replay));
+    assert_eq!(report(&db, bill(2, 9, false), 52), Err(Reason::IdConflict));
+    assert_eq!(
+        db.run_activity(52).unwrap()[0].cost,
+        Cost {
+            estimated: 10,
+            confirmed: 8,
+            outstanding: 12
+        }
+    );
+    assert_eq!(
+        db.record_run(&owner, b, Reserve(request(120)), 53),
+        Err(Reason::BudgetExceeded)
+    );
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(report(&db, bill(3, 10, true), 60), Ok(Applied));
+    assert_eq!(report(&db, bill(1, 5, false), 61), Ok(Applied));
+    assert_eq!(report(&db, bill(4, 9, true), 61), Err(Reason::IdConflict));
+    let run = db.run_activity(61).unwrap().pop().unwrap();
+    assert_eq!(
+        run.cost,
+        Cost {
+            estimated: 10,
+            confirmed: 10,
+            outstanding: 0
+        }
+    );
+    assert_eq!(run.reservations[0].state, AllocationState::Settled);
+
+    for event in [Reserve(request(60)), Issue, Bind(key("another"))] {
+        assert_eq!(db.record_run(&owner, b, event, 62), Ok(Applied));
+    }
+    assert_eq!(
+        db.record_run(&owner, c, Reserve(request(60)), 62),
+        Ok(Applied)
+    );
+    assert_eq!(report(&db, bill(4, 15, true), 63), Ok(Applied));
+    let run = db.inspect_run(&owner).unwrap();
+    assert_eq!(run.activity(63).review, Some(Review::Spend));
+    assert_eq!(run.check_placement(b, 5, 63), Err(Reason::BudgetReview));
+    assert_eq!(
+        db.record_run(&owner, c, Issue, 63),
+        Err(Reason::BudgetReview)
+    );
+    assert_eq!(
+        db.record_run(&owner, Uuid::from_u128(4), Reserve(request(1)), 63),
+        Err(Reason::BudgetReview)
+    );
+    assert_eq!(db.record_run(&owner, c, Cancel, 64), Ok(Applied));
+    assert_eq!(report(&db, bill(5, u64::MAX, true), 65), Ok(Applied));
+    let json = serde_json::to_value(db.run_activity(65).unwrap()).unwrap();
+    assert_eq!(json[0]["cost"]["confirmed"], u64::MAX.to_string());
 }

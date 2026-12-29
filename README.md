@@ -30,6 +30,29 @@ After verifying T3 access for each job, record its exact target with `sandbox_le
 
 An outstanding lease protects the machine identity and project mapping from reassignment. A review deadline never stops a machine or releases a job. Pausing wakes still allows recording work on an available machine. Preserve the registry and reconcile uncertain submissions in T3 by client request ID before releasing or retrying. For manual recovery, open Activity, select Review lease and confirm the job ended or never started. Release affects only that job’s lease.
 
+## Temporary run budgets
+
+The local Rust API supports simulated runs. Existing wakes and job leases do not open runs or incur ledger charges. Activity reads the ledger locally. Live creation and deletion remain disabled.
+
+Use one stable reservation UUID per temporary resource, shared across jobs. Times are Unix seconds. Given an immutable run budget, a priced request and a simulated provider identity, the [executable example](crates/local/tests/budget.rs) follows this sequence.
+
+```rust
+let owner = budget.owner.clone();
+let _ = db.open_run(budget, now)?;
+let _ = db.record_run(&owner, id, Reserve(request), now)?;
+if db.record_run(&owner, id, Issue, now)? == Change::Applied {
+    // Simulate one create. On a lost reply reconcile by id before binding.
+    let _ = db.record_run(&owner, id, Bind(key), now)?;
+}
+let run = db.inspect_run(&owner)?;
+let activity = run.activity(now);
+```
+
+- The run clock starts at open. Reserve holds a slot and the full quoted lifetime, rounded up to started units. Issue checks the remaining run time again. Only a fresh, committed Issue permits an attempt. Cancel applies before issue. ConfirmUnused requires proof the attempt is over and created no liability. A timeout alone keeps the hold.
+- Bind claims the exact provider, account and immutable resource ID for one allocation. Use `check_placement` for additional jobs within its lifetime. This is a read-only check. A future scheduler must repeat it in the transaction that assigns work.
+- Observe records half-open billable or nonbillable provider intervals. Fleet rounds the union of billable seconds once per resource, at a fixed integer price in millionths of the named currency per started unit. Missing observations stay unknown. Supply a known upper-bound rate covering all charges or leave pricing unknown to block admission.
+- End frees capacity on confirmed termination. Bills are revisioned, nondecreasing cumulative totals for that resource in the same currency. Partial bills count toward the hold. A final total after End replaces the hold, even if runtime observations are incomplete. Estimates are independent. Unexpected partial prices and exceeded limits block admissions and call for review. No expiry stops a resource.
+
 ## Build
 
 On an Ubuntu 24.04 Boat host, run `bash scripts/boat.sh setup` once and then `bash scripts/boat.sh build`. See [Boat build setup](docs/boat-build.md) for the project-local toolchain, runtime checks and output locations.

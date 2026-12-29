@@ -98,3 +98,44 @@ fn invalid_scopes_unknown_prices_currency_mismatch_and_overflow_fail_closed() {
     r.rate.as_mut().unwrap().price.micros = u64::MAX;
     assert_eq!(reserve(r), Err(Reason::BudgetExceeded));
 }
+
+#[test]
+fn incomplete_billing_cannot_clear_review_or_hide_an_overdue_resource() {
+    use t3fleet_core::{Key, Report, Review};
+    let mut run = Run::open(budget(), 10).unwrap();
+    let id = Uuid::from_u128(1);
+    let key = Key {
+        provider: Kind::Boat,
+        account: "account".into(),
+        resource: "one".into(),
+    };
+    let observe = |report| Observe {
+        key: key.clone(),
+        report,
+    };
+    for event in [Reserve(request(120)), Issue, Bind(key.clone())] {
+        assert_eq!(run.apply(id, event, 10), Ok(Applied));
+    }
+    assert_eq!(run.activity(9).review, Some(Review::Clock));
+    assert_eq!(run.activity(130).review, Some(Review::Duration));
+    assert_eq!(run.activity(131).cost.outstanding, 30);
+    let bill = |currency: &str| {
+        observe(Report::Bill {
+            revision: 1,
+            total: Money {
+                currency: currency.into(),
+                micros: 15,
+            },
+            final_bill: false,
+        })
+    };
+    assert_eq!(run.apply(id, bill("EUR"), 20), Err(Reason::InvalidInput));
+    assert_eq!(run.apply(id, bill("USD"), 20), Ok(Applied));
+    assert_eq!(run.activity(90).review, Some(Review::Price));
+    assert_eq!(
+        run.apply(id, observe(Report::End { at: 90 }), 90),
+        Ok(Applied)
+    );
+    assert_eq!(run.activity(91).review, Some(Review::Price));
+    assert_eq!(run.activity(91).cost.committed(), 20);
+}

@@ -2,6 +2,8 @@
   import { onMount } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { Monitor, FolderGit2, History, Pause, Play, Settings, Plus, ChevronRight, Server, Pencil, Trash2, X, ShieldCheck, Radio, Power, Clock3, Info } from '@lucide/svelte'
+  import RunActivity from './RunActivity.svelte'
+  import {readRuns,type RunActivity as Run} from './budgets'
   import icon from '../icons/icon.png'
   import { read,readLeases,releaseLease,review,type Lease,probe,signIn,setup,date,powerLabels,activity,describe,active,emptyMachine,type Machine,type Mapping,type Snapshot } from './model'
   const pages = [{name:'Machines',icon:Monitor},{name:'Projects',icon:FolderGit2},{name:'Activity',icon:History}]
@@ -9,6 +11,7 @@
   let selected=$state('')
   let registry=$state<Snapshot>({machines:[],mappings:[],journal:[],paused:false})
   let leases=$state<Lease[]>(), leaseError=$state(''), selectedLease=$state<Lease>(), confirmed=$state(false)
+  let runs=$state<Run[]>(), runError=$state('')
   let current=$derived(registry.machines.find(e=>e.machine.name===selected)??registry.machines[0])
   let rows=$derived(registry.machines.map(({machine:m})=>({m,count:registry.journal.filter(t=>t.machine===m.name&&active(t)).length})))
   let m=$derived(current?.machine)
@@ -24,6 +27,8 @@
     if(page==='Activity'){
       try{leases=await readLeases();leaseError=''}
       catch{leaseError='Could not read outstanding job leases. Check the local registry.'}
+      try{runs=await readRuns();runError=''}
+      catch{runError='Could not read run budgets. Check the local registry before allocating resources.'}
     }
   }
   onMount(()=>{
@@ -162,6 +167,14 @@
         </div>
       {:else}<p class="empty">No outstanding job leases.</p>{/each}
     {:else}<p>Reading local leases…</p>{/if}
+    <h2>Run budgets</h2>
+    {#if runError}
+      <div role="alert">{runError}</div>
+    {:else if runs}
+      {#each runs as run (run.owner.run_id)}
+        <RunActivity {run}/>
+      {:else}<p class="empty">No budgeted runs. Wake requests are tracked separately.</p>{/each}
+    {:else}<p>Reading local budgets…</p>{/if}
     <h2>Wake requests</h2>
     {#each registry.journal as t}
       <div class="record">
