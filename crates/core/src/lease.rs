@@ -114,12 +114,8 @@ impl Lease {
 
     pub fn release(&mut self, scope: LeaseScope<'_>, now: u64) -> Result<(), Reason> {
         self.check_scope(scope)?;
-        if self.released_at.is_none() {
-            if now < self.acquired_at {
-                return Err(Reason::InvalidInput);
-            }
-            self.released_at = Some(now);
-        }
+        // A wall-clock correction must not strand the job or invert its interval.
+        self.released_at.get_or_insert(now.max(self.acquired_at));
         Ok(())
     }
 }
@@ -239,12 +235,21 @@ mod tests {
         ] {
             assert_eq!(lease.release(wrong, 80), Err(Reason::IdentityMismatch));
         }
-        assert_eq!(lease.release(scope, 9), Err(Reason::InvalidInput));
         assert_eq!(lease.status(100), LeaseStatus::Overdue);
         lease.release(scope, 100).unwrap();
         lease.release(scope, 200).unwrap();
         assert_eq!(lease.released_at, Some(100));
         assert_eq!(lease.status(200), LeaseStatus::Released);
         assert_eq!(lease.clone().replay(&request), Ok(lease));
+    }
+
+    #[test]
+    fn release_survives_a_backward_clock_adjustment() {
+        let (state, request) = fixture();
+        let mut lease = Lease::acquire(request.clone(), &state, 10).unwrap();
+        lease.release(request.scope(), 9).unwrap();
+        lease.release(request.scope(), 12).unwrap();
+        assert_eq!(lease.released_at, Some(10));
+        assert_eq!(lease.validate(), Ok(()));
     }
 }
