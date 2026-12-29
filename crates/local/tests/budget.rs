@@ -363,3 +363,66 @@ fn delayed_cumulative_bills_replace_holds_and_overruns_block_all_new_work() {
     let json = serde_json::to_value(db.run_activity(65).unwrap()).unwrap();
     assert_eq!(json[0]["cost"]["confirmed"], u64::MAX.to_string());
 }
+
+#[test]
+fn partial_prices_use_billable_time_at_receipt_in_either_delivery_order() {
+    for late in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fleet.sqlite");
+        let db = Database::open(&path).unwrap();
+        let owner = budget().owner;
+        let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+        assert_eq!(db.open_run(budget(), 10), Ok(Applied));
+        for event in [Reserve(request(120)), Issue, Bind(key("box"))] {
+            assert_eq!(db.record_run(&owner, a, event, 10), Ok(Applied));
+        }
+        assert_eq!(
+            db.record_run(&owner, b, Reserve(request(60)), 10),
+            Ok(Applied)
+        );
+        let report = |report, now| {
+            db.record_run(
+                &owner,
+                a,
+                Observe {
+                    key: key("box"),
+                    report,
+                },
+                now,
+            )
+        };
+        let free = interval(10, 70, false);
+        if !late {
+            assert_eq!(report(free.clone(), 70), Ok(Applied));
+        }
+        assert_eq!(report(bill(1, 10, false), 70), Ok(Applied));
+        if late {
+            assert_eq!(db.run_activity(70).unwrap()[0].review, None);
+            assert_eq!(report(interval(70, 90, true), 90), Ok(Applied));
+            assert_eq!(report(free, 90), Ok(Applied));
+        }
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let run = db.inspect_run(&owner).unwrap();
+        assert_eq!(run.activity(90).review, Some(Review::Price));
+        assert!(run.activity(90).reservations[0].unknown_liability);
+        assert_eq!(run.check_placement(a, 1, 90), Err(Reason::BudgetReview));
+        assert_eq!(
+            db.record_run(&owner, b, Issue, 90),
+            Err(Reason::BudgetReview)
+        );
+        assert_eq!(
+            db.record_run(&owner, c, Reserve(request(1)), 90),
+            Err(Reason::BudgetReview)
+        );
+        let excess = Observe {
+            key: key("box"),
+            report: bill(2, 31, false),
+        };
+        assert_eq!(db.record_run(&owner, a, excess, 91), Ok(Applied));
+        let activity = db.run_activity(91).unwrap().pop().unwrap();
+        assert_eq!(activity.review, Some(Review::Spend));
+        assert_eq!(activity.reservations[0].cost.outstanding, 0);
+        assert!(activity.reservations[0].unknown_liability);
+    }
+}

@@ -9,7 +9,7 @@ const reservation = z.object({
   state:z.enum(['reserved','pending','active','unused','ended','settled']),
   duration_secs:z.int().positive(),issued_at:z.int().nonnegative().nullable(),
   unit_secs:z.int().positive(),unit_micros:micros,
-  runtime_secs:z.int().nonnegative(),unknown_secs:z.int().nonnegative(),billed:z.boolean(),cost
+  runtime_secs:z.int().nonnegative(),unknown_secs:z.int().nonnegative(),billed:z.boolean(),unknown_liability:z.boolean(),cost
 })
 const run = z.object({
   owner:z.object({run_id:z.guid(),origin:z.string(),project:z.string()}),

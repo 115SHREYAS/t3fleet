@@ -22,6 +22,7 @@
     <details>
       <summary>
         {r.provider} · {r.resource??r.account} · {allocationStates[r.state]} · {money(r.cost.outstanding)} reserved
+        {#if r.unknown_liability} · <strong>Remaining cost unknown</strong>{/if}
         {#if r.unknown_secs} · {r.unknown_secs}s unobserved{/if}
       </summary>
       <small>Account {r.account} · Reservation {r.id}</small>

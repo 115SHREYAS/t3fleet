@@ -10,7 +10,7 @@ const run:RunActivity={
   reservations:[{
     id:'00000000-0000-0000-0000-000000000002',provider:'boat',account:'owner',resource:null,
     state:'pending',issued_at:100,duration_secs:60,unit_secs:60,unit_micros:'300000',
-    runtime_secs:0,unknown_secs:60,billed:false,cost
+    runtime_secs:0,unknown_secs:60,billed:false,unknown_liability:false,cost
   }]
 }
 
@@ -26,4 +26,12 @@ it('preserves exact micro amounts and rejects lossy IPC numbers',async()=>{
   expect(amount('USD','18446744073709551615')).toBe('USD 18446744073709.551615')
   vi.mocked(invoke).mockResolvedValueOnce([{...run,cost:{...cost,confirmed:0}}])
   await expect(readRuns()).rejects.toThrow()
+})
+it('preserves unknown remaining costs alongside a spend warning and zero hold',async()=>{
+  const cost={estimated:'0',confirmed:'600000',outstanding:'0'}
+  const reservation={...run.reservations[0],state:'active',resource:'box',billed:true,unknown_liability:true,cost}
+  vi.mocked(invoke).mockResolvedValueOnce([{...run,review:'spend',cost,reservations:[reservation]}])
+  const [activity]=await readRuns()
+  expect(activity?.review).toBe('spend')
+  expect(activity?.reservations[0]?.unknown_liability).toBe(true)
 })

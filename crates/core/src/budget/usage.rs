@@ -27,16 +27,38 @@ struct Interval {
     billable: bool,
 }
 
+#[derive(Debug)]
+struct Bill {
+    micros: u64,
+    final_bill: bool,
+    received_at: u64,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Usage {
     pub key: Option<Key>,
     pub ended_at: Option<u64>,
-    unexpected_price: bool,
     intervals: Vec<Interval>,
-    bills: BTreeMap<u64, (u64, bool)>,
+    bills: BTreeMap<u64, Bill>,
 }
 
 impl Usage {
+    // Recheck each receipt against what could have been billed by then.
+    // Later billable time cannot explain an earlier charge, and delayed
+    // nonbillable observations may narrow the bound retroactively.
+    fn unexpected_price(&self, issued: u64, rate: &Rate) -> bool {
+        self.bills.values().any(|bill| {
+            let at = bill.received_at.min(self.ended_at.unwrap_or(u64::MAX));
+            let free: u64 = self
+                .intervals
+                .iter()
+                .filter(|i| !i.billable)
+                .map(|i| i.end.min(at).saturating_sub(i.start))
+                .sum();
+            u128::from(bill.micros) > rate.cost(at.saturating_sub(issued) - free)
+        })
+    }
+
     pub fn record(
         &mut self,
         issued: u64,
@@ -104,9 +126,8 @@ impl Usage {
                 {
                     return Err(Reason::InvalidInput);
                 }
-                let observation = (total.micros, final_bill);
                 if let Some(old) = self.bills.get(&revision) {
-                    return if *old == observation {
+                    return if old.micros == total.micros && old.final_bill == final_bill {
                         Ok(Change::Replay)
                     } else {
                         Err(Reason::IdConflict)
@@ -118,22 +139,27 @@ impl Usage {
                     .bills
                     .range(..revision)
                     .next_back()
-                    .is_some_and(|(_, &(cost, settled))| {
-                        cost > total.micros || (settled && !final_bill)
+                    .is_some_and(|(_, prev)| {
+                        prev.micros > total.micros || (prev.final_bill && !final_bill)
                     })
                     || self
                         .bills
                         .range(revision..)
                         .next()
-                        .is_some_and(|(_, &(cost, settled))| {
-                            cost < total.micros || (final_bill && !settled)
+                        .is_some_and(|(_, next)| {
+                            next.micros < total.micros || (final_bill && !next.final_bill)
                         })
                 {
                     return Err(Reason::IdConflict);
                 }
-                let elapsed = self.ended_at.unwrap_or(now).saturating_sub(issued);
-                self.unexpected_price |= u128::from(total.micros) > rate.cost(elapsed);
-                self.bills.insert(revision, observation);
+                self.bills.insert(
+                    revision,
+                    Bill {
+                        micros: total.micros,
+                        final_bill,
+                        received_at: now,
+                    },
+                );
             }
         }
         Ok(Change::Applied)
@@ -189,6 +215,8 @@ pub struct ReservationActivity {
     pub runtime_secs: u64,
     pub unknown_secs: u64,
     pub billed: bool,
+    /// The quoted hold no longer bounds outstanding charges.
+    pub unknown_liability: bool,
     pub cost: Cost,
 }
 
@@ -238,7 +266,7 @@ impl Run {
                 .bills
                 .values()
                 .next_back()
-                .copied()
+                .map(|bill| (bill.micros, bill.final_bill))
                 .unwrap_or_default();
             let state = if r.unused {
                 Unused
@@ -289,9 +317,10 @@ impl Run {
             {
                 run.review = Some(Review::Duration);
             }
-            if held && (usage.unexpected_price || confirmed > rate.cost(elapsed)) {
-                // A partial bill beyond the quoted charge so far means the
-                // upper bound is no longer reliable. Await final settlement.
+            let unknown_liability = held
+                && r.issued_at
+                    .is_some_and(|issued| usage.unexpected_price(issued, rate));
+            if unknown_liability {
                 run.review = Some(Review::Price);
             }
             run.cost.estimated = run.cost.estimated.saturating_add(cost.estimated);
@@ -311,6 +340,7 @@ impl Run {
                 runtime_secs: runtime,
                 unknown_secs: elapsed.saturating_sub(covered),
                 billed: !usage.bills.is_empty(),
+                unknown_liability,
                 cost,
             });
         }
