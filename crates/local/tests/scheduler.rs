@@ -160,9 +160,19 @@ fn explicit_policy_lifetime_and_failed_writes_guard_the_whole_placement() {
         .observe(target, &idle(target, 60, &[]), false, 60)
         .unwrap();
     fleet.cleanup(target, true, 60).unwrap();
+    // Stopped resources still occupy capacity and can overrun the quote.
     assert_eq!(
         db.schedule(job(4), 91).unwrap().placement.state,
-        State::Queued(Reason::Deadline)
+        State::Queued(Reason::BudgetReview)
+    );
+    db.schedule(request(4, Action::Cancel), 91).unwrap();
+    fleet
+        .observe(target, &idle(target, 92, &[]), false, 92)
+        .unwrap();
+    fleet.delete(target, true, 92).unwrap();
+    assert_eq!(
+        db.schedule(job(5), 93).unwrap().placement.state,
+        State::Queued(Reason::BudgetReview)
     );
 }
 
@@ -312,6 +322,13 @@ fn pin_and_submission_intent_survive_reopen_and_block_early_release() {
             .unwrap_err(),
         Reason::InUse
     );
+    let fleet = SimulatedFleet::new(&reopened, Kind::Boat, "test").unwrap();
+    let t = &job.target;
+    assert_eq!(
+        fleet.observe(t, &idle(t, 15, &[job.job_id]), false, 15),
+        Err(Reason::InUse)
+    );
+    assert_eq!(fleet.cleanup(t, true, 15), Err(Reason::InUse));
     assert_eq!(host.export(&job, &w.revision), Err(Reason::InUse));
     assert_eq!(
         reopened.release_lease(lease.request.scope(), 15),

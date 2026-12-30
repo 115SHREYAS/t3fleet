@@ -120,7 +120,8 @@ impl SimulatedFleet<'_> {
             let id = target.operation;
             let result = (|| {
                 let (item, receipt) = self.exact(db, target, now)?;
-                if item.status != Status::Active || receipt.retired_at.is_some() {
+                if !(item.status == Status::Active || (!automatic && item.status == Status::Stopped))
+                    || receipt.retired_at.is_some() || item.stopped_at != receipt.stopped_at {
                     return Err(Reason::NotRunning);
                 }
                 check(db, target, sample, receipt.created_at, automatic, now)?;

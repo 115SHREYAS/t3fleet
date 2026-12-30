@@ -22,7 +22,7 @@ use t3fleet_local::{
     scheduler::SimulationPolicy,
     socket::Listener,
     source::{Input, Job, SourceHost, Workspace},
-    temporary::{Evidence, SimulatedFleet, Status, Target},
+    temporary::{Evidence, SimulatedFleet, Status, Target, Watch},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -529,31 +529,75 @@ async fn three_destinations_two_parallel_writers_and_one_independent_test() {
     assert!(db.outstanding_leases().unwrap().is_empty());
     let inventory = fleet.inventory(&owner, now()).unwrap();
     assert_eq!(inventory.len(), 3);
-    for item in inventory {
-        let at = now();
-        let sample = Evidence {
-            target: item.target.clone(),
-            verified: true,
-            activity_at: at,
-            tasks_at: at,
-            last_activity: at,
-            connections: 0,
-            running: 0,
-            pending: 0,
-            finished_jobs: [&backend, &frontend, &held, &test]
-                .into_iter()
-                .filter(|w| w.job.target == item.target)
-                .map(|w| w.job.job_id)
-                .collect(),
-            expires: Some(at + 300),
-        };
-        fleet.observe(&item.target, &sample, false, at).unwrap();
+    // Drive the local Boat pilot with a deterministic clock. Collect both
+    // activity and T3 end evidence for each exact destination every 15s.
+    let finished = now();
+    let sample = |target: &Target, at| Evidence {
+        target: target.clone(),
+        verified: true,
+        activity_at: at,
+        tasks_at: at,
+        last_activity: finished,
+        connections: 0,
+        running: 0,
+        pending: 0,
+        finished_jobs: [&backend, &frontend, &held, &test]
+            .into_iter()
+            .filter(|w| w.job.target == *target)
+            .map(|w| w.job.job_id)
+            .collect(),
+        expires: Some(finished + 300),
+    };
+    // A submitted job and released lease still need T3 completion evidence.
+    let target = &test.job.target;
+    let mut missing = sample(target, finished);
+    missing.finished_jobs.clear();
+    assert_eq!(
+        fleet.observe(target, &missing, false, finished),
+        Err(Reason::InUse)
+    );
+    assert_eq!(fleet.cleanup(target, true, finished), Err(Reason::InUse));
+    let stop = finished + 90;
+    for at in [finished + 60, finished + 75, stop] {
+        for item in &inventory {
+            let t = &item.target;
+            let decision = fleet.observe(t, &sample(t, at), true, at).unwrap();
+            if at < stop {
+                assert_eq!(decision, Watch::Grace { until: stop });
+                assert_eq!(fleet.stop_if_idle(t, at), Err(Reason::InUse));
+            } else {
+                assert_eq!(decision, Watch::Ready);
+                let stopped = fleet.stop_if_idle(t, at).unwrap();
+                assert_eq!(stopped.status, Status::Stopped);
+                assert!(stopped.cleanup_required());
+                assert_eq!(stopped.stopped_at, Some(stop));
+                assert_eq!(fleet.delete(t, true, at), Err(Reason::InUse));
+            }
+        }
+    }
+    let held_cost = db.inspect_run(&owner).unwrap().activity(stop);
+    assert_eq!(held_cost.occupied, 3);
+    assert!(held_cost.cost.outstanding > 0);
+    let delete = stop + 60;
+    for item in &inventory {
+        let t = &item.target;
+        let kept = fleet.reconcile(&owner, t.operation, delete).unwrap();
+        assert_eq!(kept.residual_micros, 10);
+        fleet.observe(t, &sample(t, delete), false, delete).unwrap();
+        assert_eq!(fleet.delete(t, false, delete), Err(Reason::Declined));
+        let retired = fleet.delete(t, true, delete).unwrap();
+        assert_eq!(retired.status, Status::Retired);
+        assert!(!retired.cleanup_required());
+        assert_eq!(retired.residual_micros, 10);
+    }
+    for w in [&backend, &frontend, &test, &held] {
         assert_eq!(
-            fleet.cleanup(&item.target, true, now()).unwrap().status,
-            Status::Retired
+            host.read_output(&w.job).unwrap(),
+            fs::read(&w.artifact).unwrap()
         );
     }
-    let report = db.inspect_run(&owner).unwrap().activity(now());
+    let report = db.inspect_run(&owner).unwrap().activity(delete);
+    assert_eq!(report.cost.confirmed, held_cost.cost.confirmed + 30);
     assert_eq!(report.occupied, 0);
     assert_eq!(report.cost.outstanding, 0);
     assert!(report.cost.confirmed > 0);

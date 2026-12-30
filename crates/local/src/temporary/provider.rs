@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Receipt {
     pub created_at: u64,
+    pub stopped_at: Option<u64>,
     pub retired_at: Option<u64>,
 }
 
@@ -20,14 +21,16 @@ impl SimulatedFleet<'_> {
         }
         let row: Option<(String, Receipt)> = db
             .query_row(
-                "SELECT target, created_at, retired_at FROM simulated_resources WHERE operation=?1",
+                "SELECT target, created_at, stopped_at, retired_at FROM simulated_resources
+                 LEFT JOIN simulated_stops USING(operation) WHERE operation=?1",
                 [target.operation.to_string()],
                 |r| {
                     Ok((
                         r.get(0)?,
                         Receipt {
                             created_at: r.get(1)?,
-                            retired_at: r.get(2)?,
+                            stopped_at: r.get(2)?,
+                            retired_at: r.get(3)?,
                         },
                     ))
                 },
@@ -39,6 +42,11 @@ impl SimulatedFleet<'_> {
         };
         if serde_json::from_str::<Target>(&saved).map_err(storage)? != *target {
             return Err(Reason::IdentityMismatch);
+        }
+        if receipt.stopped_at.is_some_and(|stop| {
+            stop < receipt.created_at || receipt.retired_at.is_some_and(|end| end < stop)
+        }) {
+            return Err(Reason::InvalidMetadata);
         }
         Ok(Some(receipt))
     }
@@ -63,13 +71,32 @@ impl SimulatedFleet<'_> {
         Ok(())
     }
 
+    pub(super) fn stop(&self, db: &Connection, target: &Target, now: u64) -> Result<(), Reason> {
+        let receipt = self.inspect(db, target)?.ok_or(Reason::UnknownOutcome)?;
+        if receipt.retired_at.is_some() || receipt.stopped_at.is_some() || now < receipt.created_at
+        {
+            return Err(Reason::NotRunning);
+        }
+        if db
+            .execute(
+                "INSERT INTO simulated_stops(operation, stopped_at) VALUES(?1,?2)",
+                params![target.operation.to_string(), now],
+            )
+            .map_err(storage)?
+            != 1
+        {
+            return Err(Reason::UnknownOutcome);
+        }
+        Ok(())
+    }
+
     pub(super) fn retire(&self, db: &Connection, target: &Target, now: u64) -> Result<(), Reason> {
         let receipt = self.inspect(db, target)?.ok_or(Reason::UnknownOutcome)?;
         if receipt.retired_at.is_some() {
             return Ok(());
         }
-        if now < receipt.created_at {
-            return Err(Reason::InvalidInput);
+        if receipt.stopped_at.is_none_or(|stop| now < stop) {
+            return Err(Reason::InUse);
         }
         let changed = db.execute(
             "UPDATE simulated_resources SET retired_at=?2 WHERE operation=?1 AND retired_at IS NULL",
@@ -143,12 +170,15 @@ mod tests {
         state.machines[0].machine.environment.clear();
         state.machines[0].machine.key = target.key.clone();
         assert_eq!(db.save(&state), Err(Reason::IdConflict));
+        assert_eq!(retire(&target, 20), Err(Reason::InUse));
+        db.transaction(|sql| fleet.stop(sql, &target, 20)).unwrap();
         retire(&target, 21).unwrap();
         retire(&target, 22).unwrap();
         assert_eq!(
             db.transaction(|sql| fleet.inspect(sql, &target)),
             Ok(Some(Receipt {
                 created_at: 10,
+                stopped_at: Some(20),
                 retired_at: Some(21)
             }))
         );

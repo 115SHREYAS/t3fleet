@@ -384,6 +384,13 @@ fn lost_export_receipt_recovers_without_the_writer_and_protects_retirement() {
     assert_eq!(fleet.cleanup(&job.target, true, 41), Err(Reason::Storage));
     fs::write(&w.artifact, &bytes).unwrap();
     fleet.cleanup(&job.target, true, 42).unwrap();
+    fleet
+        .observe(t, &idle(t, 43, &[job.job_id]), false, 43)
+        .unwrap();
+    fs::write(&w.artifact, "changed after stop").unwrap();
+    assert_eq!(fleet.delete(t, true, 43), Err(Reason::IdentityMismatch));
+    fs::write(&w.artifact, &bytes).unwrap();
+    fleet.delete(t, true, 44).unwrap();
     assert_eq!(host.export(job, &head).unwrap(), output);
 }
 
@@ -647,4 +654,38 @@ fn ignored_build_products_block_initial_verification_but_stay_out_of_export() {
             .unwrap()
             .exists(Oid::hash_object(git2::ObjectType::Blob, b"output").unwrap())
     );
+}
+
+#[test]
+fn edits_after_export_block_both_watchdog_and_deletion() {
+    let run = Run::new();
+    let job = &run.jobs[0];
+    let host = run.host();
+    let w = host.prepare(job, Input::Git(&run.base), 21).unwrap();
+    host.export(job, &run.base).unwrap();
+    run.db.release_lease(scope(job), 22).unwrap();
+    let fleet = SimulatedFleet::new(&run.db, Kind::Boat, "account").unwrap();
+    let t = &job.target;
+    for at in [82, 97, 112] {
+        let mut sample = idle(t, at, &[job.job_id]);
+        sample.last_activity = 22;
+        fleet.observe(t, &sample, true, at).unwrap();
+    }
+    let late = w.directory.join("late");
+    fs::write(&late, "new work").unwrap();
+    assert_eq!(fleet.stop_if_idle(t, 112), Err(Reason::InUse));
+    fs::remove_file(&late).unwrap();
+    fleet
+        .observe(t, &idle(t, 113, &[job.job_id]), false, 113)
+        .unwrap();
+    fleet.cleanup(t, true, 113).unwrap();
+    fleet
+        .observe(t, &idle(t, 114, &[job.job_id]), false, 114)
+        .unwrap();
+    commit(
+        &Repository::open(&w.directory).unwrap(),
+        "late",
+        "unexported",
+    );
+    assert_eq!(fleet.delete(t, true, 114), Err(Reason::IdentityMismatch));
 }

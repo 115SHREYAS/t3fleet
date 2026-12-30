@@ -131,12 +131,19 @@ fn third_refused_keeps_two_distinct_obligations_and_settles_only_confirmed_clean
     assert_eq!(db.run_activity(40).unwrap()[0].cost.estimated, 10);
     assert_eq!(fleet.cleanup(a, true, 39), Err(Reason::InvalidInput));
     fleet.observe(a, &idle(a, 50, &[]), false, 50).unwrap();
-    let retired = fleet.cleanup(a, true, 50).unwrap();
+    assert_eq!(fleet.delete(a, true, 50), Err(Reason::UnknownOutcome));
+    let stopped = fleet.cleanup(a, true, 50).unwrap();
+    assert_eq!(stopped.status, Stopped);
+    assert!(stopped.cleanup_required());
+    assert_eq!(fleet.delete(a, true, 50), Err(Reason::InUse));
+    fleet.observe(a, &idle(a, 51, &[]), false, 51).unwrap();
+    assert_eq!(fleet.delete(a, false, 51), Err(Reason::Declined));
+    let retired = fleet.delete(a, true, 51).unwrap();
     assert_eq!(retired.status, Retired);
     assert_eq!(fleet.cleanup(a, true, 90), Ok(retired));
     let activity = db.run_activity(90).unwrap().pop().unwrap();
     assert_eq!(activity.occupied, 1);
-    assert_eq!(activity.reservations[0].runtime_secs, 30);
+    assert_eq!(activity.reservations[0].runtime_secs, 31);
     assert_eq!(activity.reservations[0].state, AllocationState::Settled);
     assert_eq!(
         activity.cost,
@@ -148,8 +155,10 @@ fn third_refused_keeps_two_distinct_obligations_and_settles_only_confirmed_clean
     );
     fleet.observe(b, &idle(b, 90, &[]), false, 90).unwrap();
     fleet.cleanup(b, true, 90).unwrap();
+    fleet.observe(b, &idle(b, 91, &[]), false, 91).unwrap();
+    fleet.delete(b, true, 91).unwrap();
     assert_eq!(
-        db.run_activity(90).unwrap()[0].cost,
+        db.run_activity(91).unwrap()[0].cost,
         Cost {
             estimated: 30,
             confirmed: 30,
@@ -260,18 +269,53 @@ fn lost_create_and_retire_replies_recover_without_a_second_mutation() {
     sql.execute_batch("DROP TRIGGER lost;").unwrap();
     let db = Database::open(&path).unwrap();
     let fleet = simulate(&db);
-    let recovered = fleet.reconcile(&owner, ids[1], 100).unwrap();
+    let stopped = fleet.reconcile(&owner, ids[1], 100).unwrap();
+    assert_eq!(stopped.status, Stopped);
+    assert_eq!(stopped.stopped_at, Some(45));
+    assert!(stopped.cleanup_required());
+    assert_eq!(stopped.residual_micros, 10);
+    assert_eq!(fleet.cleanup(pending, true, 100), Ok(stopped));
+    assert_eq!(db.run_activity(100).unwrap()[0].occupied, 2);
+    assert_eq!(
+        fleet.destination(&owner, ids[1], 1, 100),
+        Err(Reason::NotRunning)
+    );
+    assert_eq!(fleet.delete(pending, true, 100), Err(Reason::InUse));
+    fleet
+        .observe(pending, &idle(pending, 101, &[]), false, 101)
+        .unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER lost BEFORE INSERT ON run_events
+         WHEN json_type(NEW.event,'$.Observe.report.End') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT,'lost'); END;",
+    )
+    .unwrap();
+    assert_eq!(fleet.delete(pending, true, 101), Err(Reason::Storage));
+    assert_eq!(fleet.inventory(&owner, 101).unwrap()[1].status, Deleting);
+    assert_eq!(
+        fleet.delete(pending, true, 102),
+        Err(Reason::UnknownOutcome)
+    );
+    assert_eq!(db.run_activity(102).unwrap()[0].occupied, 2);
+    drop(db);
+    sql.execute_batch("DROP TRIGGER lost;").unwrap();
+    let db = Database::open(&path).unwrap();
+    let fleet = simulate(&db);
+    let recovered = fleet.reconcile(&owner, ids[1], 105).unwrap();
     assert_eq!(recovered.status, Retired);
     assert!(!recovered.cleanup_required());
-    assert_eq!(fleet.cleanup(pending, true, 105), Ok(recovered));
-    let activity = db.run_activity(105).unwrap().pop().unwrap();
-    assert_eq!(activity.reservations[1].runtime_secs, 25);
+    assert_eq!(recovered.stopped_at, Some(45));
+    assert_eq!(recovered.residual_micros, 10);
+    assert_eq!(fleet.delete(pending, true, 106), Ok(recovered));
+    let activity = db.run_activity(106).unwrap().pop().unwrap();
+    assert_eq!(activity.reservations[1].runtime_secs, 81);
+    assert_eq!(activity.reservations[1].ended_at, Some(101));
     assert_eq!(activity.reservations[1].unknown_secs, 0);
     assert_eq!(
         activity.cost,
         Cost {
-            estimated: 10,
-            confirmed: 10,
+            estimated: 20,
+            confirmed: 20,
             outstanding: 20
         }
     );
@@ -463,7 +507,7 @@ fn continuous_verified_idle_is_required_and_cancellation_survives_restart() {
     for at in [200, 215, 230] {
         fleet.observe(t, &sample(at), true, at).unwrap();
     }
-    assert_eq!(fleet.stop_if_idle(t, 230).unwrap().status, Retired);
+    assert_eq!(fleet.stop_if_idle(t, 230).unwrap().status, Stopped);
 }
 
 #[test]
@@ -497,4 +541,64 @@ fn changed_evidence_after_intent_fences_placement_until_explicit_recovery() {
     let fleet = simulate(&db);
     assert_eq!(fleet.reconcile(&owner, op, 31).unwrap().status, Active);
     assert_eq!(fleet.cleanup(t, true, 31), Err(Reason::InUse));
+}
+
+#[test]
+fn deletion_rechecks_account_ownership_and_stopped_state_after_intent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = open(&db);
+    let fleet = simulate(&db);
+    let id = Uuid::new_v4();
+    let t = &fleet
+        .allocate(&owner, &[id], request(), 20)
+        .unwrap()
+        .allocations[0]
+        .target;
+    fleet.observe(t, &idle(t, 30, &[]), false, 30).unwrap();
+    fleet.cleanup(t, true, 30).unwrap();
+    fleet.observe(t, &idle(t, 31, &[]), false, 31).unwrap();
+    assert_eq!(fleet.delete(t, true, 47), Err(Reason::InvalidMetadata));
+    let mut sample = idle(t, 48, &[]);
+    sample.connections = 1;
+    assert_eq!(fleet.observe(t, &sample, false, 48), Err(Reason::InUse));
+    assert_eq!(
+        fleet.observe(t, &idle(t, 47, &[]), false, 49),
+        Err(Reason::InvalidInput)
+    );
+    fleet.observe(t, &idle(t, 50, &[]), false, 50).unwrap();
+    let wrong = SimulatedFleet::new(&db, Kind::Boat, "wrong").unwrap();
+    assert_eq!(wrong.delete(t, true, 50), Err(Reason::IdentityMismatch));
+    let sql = Connection::open(&path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER drift AFTER UPDATE OF deleting ON temporary_stops
+        WHEN NEW.deleting=1 BEGIN UPDATE simulated_resources
+        SET target=json_set(target,'$.owner.project','another'); END;",
+    )
+    .unwrap();
+    assert_eq!(fleet.delete(t, true, 50), Err(Reason::IdentityMismatch));
+    assert_eq!(
+        fleet.reconcile(&owner, id, 51),
+        Err(Reason::IdentityMismatch)
+    );
+    assert_eq!(fleet.inventory(&owner, 51).unwrap()[0].status, Deleting);
+    assert_eq!(db.run_activity(51).unwrap()[0].occupied, 1);
+    drop(db);
+    sql.execute_batch(
+        "DROP TRIGGER drift;
+        UPDATE simulated_resources SET target=json_set(target,'$.owner.project','fleet');
+        UPDATE simulated_stops SET stopped_at=31;",
+    )
+    .unwrap();
+    let db = Database::open(&path).unwrap();
+    let fleet = simulate(&db);
+    assert_eq!(fleet.reconcile(&owner, id, 52), Err(Reason::UnknownOutcome));
+    sql.execute_batch("UPDATE simulated_stops SET stopped_at=30")
+        .unwrap();
+    let recovered = fleet.reconcile(&owner, id, 53).unwrap();
+    assert_eq!(recovered.status, Stopped);
+    assert_eq!(fleet.delete(t, true, 53), Err(Reason::InUse));
+    fleet.observe(t, &idle(t, 54, &[]), false, 54).unwrap();
+    assert_eq!(fleet.delete(t, true, 54).unwrap().status, Retired);
 }

@@ -1,5 +1,6 @@
 //! Explicit, local-only temporary resources. No CLI or wake adapter participates.
 mod provider;
+mod retirement;
 mod watchdog;
 pub use watchdog::{Evidence, Watch};
 
@@ -31,6 +32,8 @@ pub enum Status {
     Creating,
     Active,
     Retiring,
+    Stopped,
+    Deleting,
     Retired,
     Unused,
 }
@@ -39,13 +42,21 @@ pub enum Status {
 pub struct Allocation {
     pub target: Target,
     pub status: Status,
+    /// Reconciled stop. The retained allocation still consumes its slot and quote.
+    pub stopped_at: Option<u64>,
+    /// Incremental started units after stop, in the run currency.
+    pub residual_micros: u128,
 }
 
 impl Allocation {
     pub fn cleanup_required(&self) -> bool {
         matches!(
             self.status,
-            Status::Creating | Status::Active | Status::Retiring
+            Status::Creating
+                | Status::Active
+                | Status::Retiring
+                | Status::Stopped
+                | Status::Deleting
         )
     }
 }
@@ -101,6 +112,15 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             target TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             retired_at INTEGER CHECK(retired_at >= created_at)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS simulated_stops(
+            operation TEXT PRIMARY KEY NOT NULL REFERENCES simulated_resources(operation),
+            stopped_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS temporary_stops(
+            operation TEXT PRIMARY KEY NOT NULL REFERENCES temporary_operations(operation),
+            stopped_at INTEGER NOT NULL,
+            deleting INTEGER NOT NULL DEFAULT 0
         ) STRICT;",
     )
 }
@@ -177,8 +197,9 @@ pub(super) fn inventory(db: &Connection, run: &Run, now: u64) -> Result<Vec<Allo
     let activity = run.activity(now);
     let mut stmt = db
         .prepare(
-            "SELECT operation, resource, environment, retiring FROM temporary_operations
-         WHERE run_id=?1 ORDER BY rowid",
+            "SELECT operation, resource, environment, retiring, stopped_at, deleting
+             FROM temporary_operations o LEFT JOIN temporary_stops USING(operation)
+             WHERE run_id=?1 ORDER BY o.rowid",
         )
         .map_err(storage)?;
     let mut rows = stmt
@@ -190,6 +211,8 @@ pub(super) fn inventory(db: &Connection, run: &Run, now: u64) -> Result<Vec<Allo
             Uuid::parse_str(&row.get::<_, String>(0).map_err(storage)?).map_err(storage)?;
         let resource = row.get(1).map_err(storage)?;
         let retiring: bool = row.get(3).map_err(storage)?;
+        let stopped_at: Option<u64> = row.get(4).map_err(storage)?;
+        let deleting: Option<bool> = row.get(5).map_err(storage)?;
         let r = activity
             .reservations
             .iter()
@@ -201,11 +224,24 @@ pub(super) fn inventory(db: &Connection, run: &Run, now: u64) -> Result<Vec<Allo
         let status = match r.state {
             AllocationState::Reserved => Status::Reserved,
             AllocationState::Pending => Status::Creating,
+            AllocationState::Active if deleting == Some(true) => Status::Deleting,
+            AllocationState::Active if stopped_at.is_some() => Status::Stopped,
             AllocationState::Active if retiring => Status::Retiring,
             AllocationState::Active => Status::Active,
             AllocationState::Unused => Status::Unused,
             AllocationState::Ended | AllocationState::Settled => Status::Retired,
         };
+        // The simulated provider keeps the reserved volume at the same
+        // all-in rate until deletion. Round the entire allocation only once.
+        let mut residual_micros = 0;
+        if let Some(stop) = stopped_at {
+            let start = r.issued_at.ok_or(Reason::Storage)?;
+            let units = |at: u64| at.saturating_sub(start).div_ceil(r.unit_secs.into());
+            let end = r
+                .ended_at
+                .unwrap_or(now.max(start.saturating_add(r.runtime_secs)));
+            residual_micros = u128::from(units(end).saturating_sub(units(stop))) * r.unit_micros;
+        }
         items.push(Allocation {
             target: Target {
                 owner: activity.owner.clone(),
@@ -218,6 +254,8 @@ pub(super) fn inventory(db: &Connection, run: &Run, now: u64) -> Result<Vec<Allo
                 environment: row.get(2).map_err(storage)?,
             },
             status,
+            stopped_at,
+            residual_micros,
         });
     }
     Ok(items)
@@ -269,7 +307,7 @@ impl SimulatedFleet<'_> {
         let receipt = self
             .inspect(db, &item.target)?
             .ok_or(Reason::UnknownOutcome)?;
-        if receipt.retired_at.is_some() {
+        if receipt.retired_at.is_some() || receipt.stopped_at.is_some() {
             return Err(Reason::NotRunning);
         }
         Ok(item.target)
@@ -385,7 +423,7 @@ impl SimulatedFleet<'_> {
             let item = find(db, &run, id, now)?;
             let receipt = self.inspect(db, &item.target)?;
             match (item.status, receipt) {
-                (Status::Unused, None) | (Status::Retired, Some(_)) => return Ok(item),
+                (Status::Unused, None) => return Ok(item),
                 (Status::Reserved, None) => {
                     let _ = record(db, &mut run, id, Cancel, now)?;
                 }
@@ -394,15 +432,27 @@ impl SimulatedFleet<'_> {
                     // transaction that prevents any later simulator insertion.
                     let _ = record(db, &mut run, id, ConfirmUnused, now)?;
                 }
-                (Status::Creating | Status::Active | Status::Retiring, Some(receipt)) => {
-                    if item.status == Status::Retiring && receipt.retired_at.is_none() {
-                        // No provider mutation. Fence out the interrupted caller before reopening.
-                        watchdog::invalidate(db, id, now)?;
-                        db.execute(
-                            "UPDATE temporary_operations SET retiring=0 WHERE operation=?1",
-                            [id.to_string()],
-                        )
-                        .map_err(storage)?;
+                (_, Some(receipt)) => {
+                    let activity = run.activity(now);
+                    let r = activity
+                        .reservations
+                        .iter()
+                        .find(|r| r.id == id)
+                        .ok_or(Reason::Storage)?;
+                    if r.issued_at != Some(receipt.created_at)
+                        || now < receipt.created_at.saturating_add(r.runtime_secs)
+                        || receipt.stopped_at.is_some_and(|stop| stop > now)
+                        || receipt.retired_at.is_some_and(|end| end > now)
+                    {
+                        return Err(Reason::InvalidMetadata);
+                    }
+                    retirement::confirm(db, &item, &receipt, now)?;
+                    if item.status == Status::Retired {
+                        return if receipt.retired_at == r.ended_at {
+                            Ok(item)
+                        } else {
+                            Err(Reason::UnknownOutcome)
+                        };
                     }
                     let key = item.target.key;
                     let _ = record(db, &mut run, id, Bind(key.clone()), now)?;
@@ -411,9 +461,6 @@ impl SimulatedFleet<'_> {
                         report,
                     };
                     let end = receipt.retired_at.unwrap_or(now);
-                    if end < receipt.created_at || end > now {
-                        return Err(Reason::InvalidInput);
-                    }
                     if end > receipt.created_at {
                         let interval = Report::Interval {
                             start: receipt.created_at,
@@ -424,23 +471,24 @@ impl SimulatedFleet<'_> {
                     }
                     if receipt.retired_at.is_some() {
                         let _ = record(db, &mut run, id, event(Report::End { at: end }), now)?;
-                        // The simulator bills exactly the quoted started units.
-                        let activity = run.activity(now);
-                        let r = activity
-                            .reservations
-                            .iter()
-                            .find(|r| r.id == id)
-                            .ok_or(Reason::Storage)?;
+                    }
+                    if receipt.stopped_at.is_some() || receipt.retired_at.is_some() {
+                        let units = (end - receipt.created_at).div_ceil(r.unit_secs.into());
+                        let charge = u128::from(units) * r.unit_micros;
                         // If an overrun exceeds the invoice type, retain the
                         // entire outstanding balance for review.
-                        if let Ok(micros) = r.cost.estimated.try_into() {
+                        if let Ok(micros) = charge.try_into() {
                             let bill = Report::Bill {
-                                revision: 1,
+                                revision: if receipt.retired_at.is_some() {
+                                    u64::MAX
+                                } else {
+                                    end
+                                },
                                 total: Money {
                                     currency: activity.currency,
                                     micros,
                                 },
-                                final_bill: true,
+                                final_bill: receipt.retired_at.is_some(),
                             };
                             let _ = record(db, &mut run, id, event(bill), now)?;
                         }
@@ -450,61 +498,5 @@ impl SimulatedFleet<'_> {
             }
             find(db, &run, id, now)
         })
-    }
-
-    /// Manual confirmation requires a fresh, explicit manual observation.
-    pub fn cleanup(
-        &self,
-        target: &Target,
-        confirmed: bool,
-        now: u64,
-    ) -> Result<Allocation, Reason> {
-        if !confirmed {
-            return Err(Reason::Declined);
-        }
-        self.shutdown(target, false, now)
-    }
-
-    /// A host must opt in on every observation through the entire grace period.
-    pub fn stop_if_idle(&self, target: &Target, now: u64) -> Result<Allocation, Reason> {
-        self.shutdown(target, true, now)
-    }
-
-    fn shutdown(&self, target: &Target, automatic: bool, now: u64) -> Result<Allocation, Reason> {
-        let id = target.operation;
-        let token = self.db.transaction(|db| {
-            let (item, receipt) = self.exact(db, target, now)?;
-            if item.status == Status::Retired && receipt.retired_at.is_some() {
-                return Ok(None);
-            }
-            if item.status != Status::Active || receipt.retired_at.is_some() {
-                return Err(Reason::UnknownOutcome);
-            }
-            let token = watchdog::authorize(db, target, receipt.created_at, automatic, now)?;
-            if db
-                .execute(
-                    "UPDATE temporary_operations SET retiring=1 WHERE operation=?1",
-                    [id.to_string()],
-                )
-                .map_err(storage)?
-                != 1
-            {
-                return Err(Reason::Storage);
-            }
-            Ok(Some(token))
-        })?;
-        if let Some(token) = token {
-            self.db.transaction(|db| {
-                let (item, receipt) = self.exact(db, target, now)?;
-                if item.status != Status::Retiring
-                    || receipt.retired_at.is_some()
-                    || watchdog::authorize(db, target, receipt.created_at, automatic, now)? != token
-                {
-                    return Err(Reason::Cancelled);
-                }
-                self.retire(db, target, now)
-            })?;
-        }
-        self.reconcile(&target.owner, id, now)
     }
 }

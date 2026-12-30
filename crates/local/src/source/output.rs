@@ -40,12 +40,12 @@ fn read(w: &Workspace, receipt: &Output) -> Result<Vec<u8>, Reason> {
     Ok(bytes)
 }
 
-fn retained(db: &Connection, w: &Workspace) -> Result<(), Reason> {
+fn retained(db: &Connection, w: &Workspace) -> Result<Output, Reason> {
     let receipt = output(db, w.job.job_id)?
         .filter(|o| o.verified)
         .ok_or(Reason::InUse)?;
     read(w, &receipt)?;
-    Ok(())
+    Ok(receipt)
 }
 
 pub(crate) fn check_release(db: &Connection, id: Uuid) -> Result<(), Reason> {
@@ -75,7 +75,17 @@ pub(crate) fn check_retirement(
         if w.job.target != *target || w.job.job_id.to_string() != id {
             return Err(Reason::IdentityMismatch);
         }
-        retained(db, &w)?;
+        let receipt = retained(db, &w)?;
+        // The checkout may already have been removed after export. If it
+        // remains, do not discard edits made after the selected final commit.
+        if w.directory.try_exists().map_err(storage)? {
+            git::clean(
+                &git::open(&w.directory)?,
+                git::oid(&receipt.revision)?,
+                w.job.job_id,
+                false,
+            )?;
+        }
         jobs.insert(w.job.job_id);
     }
     Ok(jobs)
