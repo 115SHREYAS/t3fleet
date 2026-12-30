@@ -191,7 +191,7 @@ fn check(
         || !fresh(e.activity_at)
         || !fresh(e.tasks_at)
         || e.last_activity < created
-        || e.last_activity > e.activity_at
+        || e.last_activity > e.activity_at.min(e.tasks_at)
     {
         return Err(Reason::InvalidMetadata);
     }
@@ -220,17 +220,14 @@ fn check_work(db: &Connection, target: &Target, e: &Evidence) -> Result<(), Reas
     {
         return Err(Reason::InUse);
     }
-    crate::scheduler::check_retirement(db, target, e.last_activity.min(e.tasks_at))?;
+    crate::scheduler::check_retirement(db, target, e.last_activity)?;
     let jobs = crate::source::check_retirement(db, target)?;
     if jobs != e.finished_jobs {
         return Err(Reason::InUse);
     }
     for id in jobs {
         let lease = crate::lease::lookup(db, id)?.ok_or(Reason::Storage)?;
-        if lease
-            .released_at
-            .is_none_or(|at| at > e.tasks_at || at > e.last_activity)
-        {
+        if lease.released_at.is_none_or(|at| at > e.last_activity) {
             return Err(Reason::InUse);
         }
     }

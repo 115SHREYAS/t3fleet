@@ -556,8 +556,20 @@ fn deletion_rechecks_account_ownership_and_stopped_state_after_intent() {
         .unwrap()
         .allocations[0]
         .target;
-    fleet.observe(t, &idle(t, 30, &[]), false, 30).unwrap();
-    fleet.cleanup(t, true, 30).unwrap();
+    let outdated_tasks = |at| {
+        let mut sample = idle(t, at, &[]);
+        sample.tasks_at -= 2;
+        assert_eq!(
+            fleet.observe(t, &sample, false, at),
+            Err(Reason::InvalidMetadata)
+        );
+    };
+    outdated_tasks(25);
+    assert_eq!(fleet.cleanup(t, true, 25), Err(Reason::InUse));
+    fleet.observe(t, &idle(t, 26, &[]), false, 26).unwrap();
+    fleet.cleanup(t, true, 26).unwrap();
+    outdated_tasks(29);
+    assert_eq!(fleet.delete(t, true, 29), Err(Reason::InUse));
     fleet.observe(t, &idle(t, 31, &[]), false, 31).unwrap();
     assert_eq!(fleet.delete(t, true, 47), Err(Reason::InvalidMetadata));
     let mut sample = idle(t, 48, &[]);
@@ -594,7 +606,7 @@ fn deletion_rechecks_account_ownership_and_stopped_state_after_intent() {
     let db = Database::open(&path).unwrap();
     let fleet = simulate(&db);
     assert_eq!(fleet.reconcile(&owner, id, 52), Err(Reason::UnknownOutcome));
-    sql.execute_batch("UPDATE simulated_stops SET stopped_at=30")
+    sql.execute_batch("UPDATE simulated_stops SET stopped_at=26")
         .unwrap();
     let recovered = fleet.reconcile(&owner, id, 53).unwrap();
     assert_eq!(recovered.status, Stopped);
