@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
-use t3fleet_core::{Coordinator, Key, Machine, Mapping, Observation, Reason, State};
+use t3fleet_core::{
+    Coordinator, Key, Lease, LeaseOwner, Machine, Mapping, Observation, Reason, RunActivity, State,
+};
 use t3fleet_local::{Database, pipe::Listener};
 use t3fleet_providers::{Cli, trusted_cli};
 use tauri::{
@@ -14,6 +16,18 @@ type Core<'a> = tauri::State<'a, Arc<Coordinator>>;
 #[tauri::command]
 fn cached(core: Core<'_>) -> Result<State, Reason> {
     core.snapshot()
+}
+#[tauri::command]
+fn outstanding_leases(core: Core<'_>) -> Result<Vec<Lease>, Reason> {
+    core.outstanding_leases()
+}
+#[tauri::command]
+fn run_activity(db: tauri::State<'_, Arc<Database>>) -> Result<Vec<RunActivity>, Reason> {
+    db.run_activity(t3fleet_core::now())
+}
+#[tauri::command]
+fn release_lease(core: Core<'_>, owner: LeaseOwner) -> Result<(), Reason> {
+    core.release_lease(owner).map(|_| ())
 }
 #[tauri::command]
 fn pause(core: Core<'_>, paused: bool) -> Result<(), Reason> {
@@ -134,7 +148,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
-            cached, pause, mapping, decide, detach, launch, probe, configure
+            cached,
+            outstanding_leases,
+            run_activity,
+            release_lease,
+            pause,
+            mapping,
+            decide,
+            detach,
+            launch,
+            probe,
+            configure
         ])
         .on_window_event(|w, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -157,8 +181,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_target(false)
                 .with_max_level(tracing::Level::INFO)
                 .init();
-            let db = Database::open_registry(&dir, &dir.with_file_name("dev.t3wake.desktop"))?;
-            let core = Coordinator::open(Arc::new(db), Arc::new(Cli))?;
+            let db = Arc::new(Database::open_registry(
+                &dir,
+                &dir.with_file_name("dev.t3wake.desktop"),
+            )?);
+            let core = Coordinator::open(db.clone(), Arc::new(Cli))?;
+            app.manage(db);
             app.manage(core.clone());
             let handle = app.handle().clone();
             let c = core.clone();

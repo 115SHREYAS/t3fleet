@@ -71,6 +71,8 @@ Each numbered item below is a proposed independently testable commit, in order. 
 
 ### Phase 7 — Safe retirement and live rollout
 
+**Local evidence.** The [simulated Boat pilot and recovery guide](retirement.md) covers the three-environment run. The live portion of the gate remains open and requires separate authorization. Live creation, shutdown and deletion remain disabled.
+
 1. `feat(fleet): reconcile idle temporary resources before shutdown` — Extend the advisory watchdog with explicit opt-in, fresh activity and task evidence, verified output retention and a cancellable grace period. Atomically block new placements during retirement and recheck ownership, pending work and leases immediately before acting.
 2. `feat(providers): pilot one authorized temporary environment adapter` — Verify one provider's creation, identity, billing, stop and deletion semantics on a disposable account or resource. Keep destructive deletion separately authorized. Record intent, reconcile lost replies, confirm the final provider state and surface residual charges. Add the second adapter only after the same checks pass.
 

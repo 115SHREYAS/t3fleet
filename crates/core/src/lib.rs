@@ -1,7 +1,13 @@
 //! Portable machine policy. Only the initiating T3 agent can verify a destination.
+mod budget;
 mod coordinator;
+mod lease;
+mod scheduler;
 use async_trait::async_trait;
+pub use budget::*;
 pub use coordinator::*;
+pub use lease::*;
+pub use scheduler::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -65,14 +71,14 @@ impl Machine {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Git,
     Copy,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Mapping {
     pub machine: String,
@@ -151,6 +157,11 @@ pub enum Reason {
     InsufficientRuntime,
     Storage,
     Busy,
+    Capacity,
+    BudgetExceeded,
+    BudgetReview,
+    UnknownRate,
+    InUse,
     Restarted,
     WrongVersion,
     LocalUnavailable,
@@ -216,6 +227,10 @@ impl Request {
 pub enum Call {
     List(Filter),
     Prepare(Request),
+    LeaseAcquire(LeaseRequest),
+    LeaseStatus(LeaseOwner),
+    LeaseRelease(LeaseOwner),
+    Schedule(ScheduleRequest),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -302,13 +317,27 @@ impl State {
 }
 pub trait Store: Send + Sync + 'static {
     fn load(&self) -> Result<State, Reason>;
+    /// Serialize destination changes with lease admission. Never reassign an in-use target.
     fn save(&self, state: &State) -> Result<(), Reason>;
+    fn acquire_lease(&self, request: LeaseRequest, now: u64) -> Result<Lease, Reason>;
+    fn inspect_lease(&self, scope: LeaseScope<'_>) -> Result<Lease, Reason>;
+    fn release_lease(&self, scope: LeaseScope<'_>, now: u64) -> Result<Lease, Reason>;
+    fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason>;
+    fn schedule(&self, _request: ScheduleRequest, _now: u64) -> Result<ScheduleReply, Reason> {
+        Err(Reason::SetupRequired)
+    }
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "result", content = "data", rename_all = "snake_case")]
 pub enum Reply {
     Cached(State),
     Ticket(Ticket),
+    Lease {
+        #[serde(flatten)]
+        lease: Lease,
+        status: LeaseStatus,
+    },
+    Scheduled(Box<ScheduleReply>),
     Blocked(Reason),
     Recorded,
 }

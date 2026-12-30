@@ -1,11 +1,19 @@
 //! Durable state and versioned local transport. No provider dependency.
-use rusqlite::{Connection, OptionalExtension};
+mod budget;
+mod lease;
+pub mod scheduler;
+pub mod source;
+pub mod temporary;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, sync::Mutex};
-use t3fleet_core::{Call, Reason, Reply, State, Store};
+use t3fleet_core::{Call, Lease, LeaseRequest, LeaseScope, Reason, Reply, State, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub struct Database(Mutex<Connection>);
+pub struct Database {
+    connection: Mutex<Connection>,
+    simulation: Option<scheduler::SimulationPolicy>,
+}
 impl Database {
     /// Called with the coordinator listener held. Take a consistent snapshot, including
     /// committed WAL entries, without moving or modifying the previous registry.
@@ -18,11 +26,14 @@ impl Database {
             if source.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? != 1 {
                 return Err("unsupported previous registry version".into());
             }
-            let old = Self(Mutex::new(source));
+            let old = Self {
+                connection: Mutex::new(source),
+                simulation: None,
+            };
             old.load().map_err(|_| "cannot read previous registry")?;
             let staged = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
             let target = staged.to_str().ok_or("invalid registry path")?;
-            old.0
+            old.connection
                 .into_inner()
                 .map_err(|_| "registry locked")?
                 .execute("VACUUM INTO ?1", [target])?;
@@ -32,23 +43,30 @@ impl Database {
     }
 
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? {
-            0 => db.execute_batch(
-                "BEGIN IMMEDIATE;
-                CREATE TABLE registry(id INTEGER PRIMARY KEY CHECK(id=1), snapshot TEXT NOT NULL);
-                PRAGMA user_version=1; COMMIT;",
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? {
+            0 => tx.execute_batch(
+                "CREATE TABLE registry(id INTEGER PRIMARY KEY CHECK(id=1), snapshot TEXT NOT NULL);
+                PRAGMA user_version=1;",
             )?,
             1 => (),
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
-        Ok(Self(Mutex::new(db)))
+        lease::init(&tx)?;
+        budget::init(&tx)?;
+        temporary::init(&tx)?;
+        source::init(&tx)?;
+        scheduler::init(&tx)?;
+        tx.commit()?;
+        Ok(Self {
+            connection: Mutex::new(db),
+            simulation: None,
+        })
     }
-}
-impl Store for Database {
-    fn load(&self) -> Result<State, Reason> {
-        let db = self.0.lock().map_err(|_| Reason::Storage)?;
+
+    fn load_registry(db: &Connection) -> Result<State, Reason> {
         let text: Option<String> = db
             .query_row("SELECT snapshot FROM registry WHERE id=1", [], |r| r.get(0))
             .optional()
@@ -58,12 +76,48 @@ impl Store for Database {
             Some(text) => serde_json::from_str(&text).map_err(|_| Reason::Storage),
         }
     }
+}
+impl Store for Database {
+    fn load(&self) -> Result<State, Reason> {
+        let db = self.connection.lock().map_err(|_| Reason::Storage)?;
+        Self::load_registry(&db)
+    }
     fn save(&self, s: &State) -> Result<(), Reason> {
         // Bounded registry and journal share a single atomic SQLite commit.
         let data = serde_json::to_string(s).map_err(|_| Reason::Storage)?;
-        let db = self.0.lock().map_err(|_| Reason::Storage)?;
-        db.execute("INSERT INTO registry VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot",[data]).map_err(|_|Reason::Storage)?;
-        Ok(())
+        self.transaction(|db| {
+            let old = Self::load_registry(db)?;
+            if old.mappings != s.mappings
+                || old.machines.iter().map(|e| &e.machine).ne(s.machines.iter().map(|e| &e.machine))
+            {
+                temporary::check_registry(db, s)?;
+                for lease in Self::outstanding(db)? {
+                    lease.request.check_reassignment(&old, s)?;
+                }
+            }
+            db.execute("INSERT INTO registry VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot",[data]).map_err(|_|Reason::Storage)?;
+            Ok(())
+        })
+    }
+
+    fn acquire_lease(&self, request: LeaseRequest, now: u64) -> Result<Lease, Reason> {
+        self.acquire_lease(request, now)
+    }
+    fn inspect_lease(&self, scope: LeaseScope<'_>) -> Result<Lease, Reason> {
+        self.inspect_lease(scope)
+    }
+    fn release_lease(&self, scope: LeaseScope<'_>, now: u64) -> Result<Lease, Reason> {
+        self.release_lease(scope, now)
+    }
+    fn schedule(
+        &self,
+        request: t3fleet_core::ScheduleRequest,
+        now: u64,
+    ) -> Result<t3fleet_core::ScheduleReply, Reason> {
+        self.schedule(request, now)
+    }
+    fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason> {
+        self.outstanding_leases()
     }
 }
 
@@ -166,7 +220,8 @@ mod tests {
         let db = Database::open(&p).unwrap();
         db.save(&State::defaults()).unwrap();
         assert_eq!(db.load().unwrap().machines.len(), 2);
-        db.0.lock()
+        db.connection
+            .lock()
             .unwrap()
             .execute_batch("UPDATE registry SET snapshot='bad'; PRAGMA user_version=9;")
             .unwrap();
