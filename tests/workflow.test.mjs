@@ -60,13 +60,18 @@ test('stale workspace and missing revision guard fail closed',async()=>{
   assert.equal(host.dispatches,0)
 })
 test('watchdog requires continuous idle evidence and honors cancellation',()=>{
-  const s={verified:true,provider:'boat',machine:'box',lastActivity:0,expires:4000,runningTasks:0,pendingTasks:0,activeConnections:0,cancelled:false}
+  const s={verified:true,owned:true,outputsVerified:true,outstandingLeases:0,run:'run',operation:'id',account:'account',environment:'env',provider:'boat',machine:'box',lastActivity:0,expires:4000,runningTasks:0,pendingTasks:0,activeConnections:0,cancelled:false}
   const c={enabled:true,graceSeconds:30}
-  const a=evaluate({...s,at:1000},null,1000,c)
-  const b=evaluate({...s,at:1015},a,1015,c)
-  assert.equal(evaluate({...s,at:1030},b,1030,c).state,'review')
-  assert.equal(evaluate({...s,at:1030,cancelled:true},b,1030,c).state,'hold')
-  assert.equal(evaluate({...s,at:1040},b,1040,c).state,'grace')
+  const a=evaluate({...s,at:1000,tasksAt:1000},null,1000,c)
+  const b=evaluate({...s,at:1015,tasksAt:1015},a,1015,c)
+  assert.equal(evaluate({...s,at:1030,tasksAt:1030},b,1030,c).state,'review')
+  assert.equal(evaluate({...s,at:1030,tasksAt:1030,cancelled:true},b,1030,c).state,'hold')
+  for(const change of [{owned:false},{outputsVerified:false},{outstandingLeases:1},{activeConnections:1},
+    {tasksAt:1014},{tasksAt:1031},{pendingTasks:1},{runningTasks:1},{operation:''}])
+    assert.equal(evaluate({...s,at:1030,tasksAt:1030,...change},b,1030,c).state,'hold')
+  for(const change of [{account:'other'},{lastActivity:1},{expires:5000},{tasksAt:1029}])
+    assert.equal(evaluate({...s,at:1030,tasksAt:1030,...change},b,1030,c).state,'grace')
+  assert.equal(evaluate({...s,at:1040,tasksAt:1040},b,1040,c).state,'grace')
 })
 
 test('denied access, stale targets and unconfirmed leases prevent dispatch',async()=>{

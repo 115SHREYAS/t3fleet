@@ -1,3 +1,5 @@
+mod common;
+use common::idle;
 use rusqlite::Connection;
 use std::sync::Arc;
 use t3fleet_core::{
@@ -128,6 +130,7 @@ fn third_refused_keeps_two_distinct_obligations_and_settles_only_confirmed_clean
     fleet.reconcile(&owner, ids[0], 40).unwrap();
     assert_eq!(db.run_activity(40).unwrap()[0].cost.estimated, 10);
     assert_eq!(fleet.cleanup(a, true, 39), Err(Reason::InvalidInput));
+    fleet.observe(a, &idle(a, 50, &[]), false, 50).unwrap();
     let retired = fleet.cleanup(a, true, 50).unwrap();
     assert_eq!(retired.status, Retired);
     assert_eq!(fleet.cleanup(a, true, 90), Ok(retired));
@@ -143,6 +146,7 @@ fn third_refused_keeps_two_distinct_obligations_and_settles_only_confirmed_clean
             outstanding: 20
         }
     );
+    fleet.observe(b, &idle(b, 90, &[]), false, 90).unwrap();
     fleet.cleanup(b, true, 90).unwrap();
     assert_eq!(
         db.run_activity(90).unwrap()[0].cost,
@@ -241,6 +245,9 @@ fn lost_create_and_retire_replies_recover_without_a_second_mutation() {
          BEGIN SELECT RAISE(ABORT,'lost'); END;",
     )
     .unwrap();
+    fleet
+        .observe(pending, &idle(pending, 45, &[]), false, 45)
+        .unwrap();
     assert_eq!(fleet.cleanup(pending, true, 45), Err(Reason::Storage));
     assert_eq!(fleet.inventory(&owner, 45).unwrap()[1].status, Retiring);
     assert_eq!(db.run_activity(45).unwrap()[0].occupied, 2);
@@ -381,4 +388,113 @@ fn restart_before_create_needs_explicit_recovery_of_both_kinds_of_hold() {
     }
     assert_eq!(db.run_activity(40).unwrap()[0].cost.committed(), 0);
     assert_eq!(count(&sql), 0);
+}
+
+#[test]
+fn continuous_verified_idle_is_required_and_cancellation_survives_restart() {
+    use t3fleet_local::temporary::{Evidence, Watch::*};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = open(&db);
+    let fleet = simulate(&db);
+    let t = &fleet
+        .allocate(&owner, &[Uuid::new_v4()], request(), 20)
+        .unwrap()
+        .allocations[0]
+        .target;
+    let sample = |at| Evidence {
+        last_activity: 20,
+        ..idle(t, at, &[])
+    };
+    assert_eq!(fleet.cleanup(t, true, 80), Err(Reason::InUse));
+    assert_eq!(fleet.stop_if_idle(t, 80), Err(Reason::InUse));
+    assert_eq!(fleet.observe(t, &sample(80), false, 80), Ok(Manual));
+    assert_eq!(fleet.stop_if_idle(t, 80), Err(Reason::InUse));
+    assert_eq!(fleet.cleanup(t, true, 96), Err(Reason::InvalidMetadata));
+    let problems: &[fn(&mut Evidence)] = &[
+        |e| e.activity_at -= 16,
+        |e| e.tasks_at -= 16,
+        |e| e.tasks_at += 1,
+        |e| e.verified = false,
+        |e| e.last_activity = e.activity_at,
+        |e| e.connections = 1,
+        |e| e.pending = 1,
+        |e| e.running = 1,
+        |e| e.expires = None,
+        |e| e.expires = Some(e.activity_at + 30),
+        |e| e.target.environment = "another".into(),
+        |e| e.target.key.account = "another".into(),
+        |e| e.target.owner.origin = "another".into(),
+    ];
+    let mut at = 100;
+    for change in problems {
+        let mut bad = sample(at + 1);
+        change(&mut bad);
+        assert!(matches!(
+            fleet.observe(t, &sample(at), true, at),
+            Ok(Grace { .. })
+        ));
+        assert!(fleet.observe(t, &bad, true, at + 1).is_err());
+        assert_eq!(fleet.stop_if_idle(t, at + 1), Err(Reason::InUse));
+        at += 2;
+    }
+    let watch = |at| fleet.observe(t, &sample(at), true, at);
+    assert_eq!(watch(130), Ok(Grace { until: 160 }));
+    assert_eq!(watch(146), Ok(Grace { until: 176 }));
+    let changed = Evidence {
+        last_activity: 21,
+        ..sample(155)
+    };
+    assert_eq!(
+        fleet.observe(t, &changed, true, 155),
+        Ok(Grace { until: 185 })
+    );
+    assert_eq!(watch(160), Ok(Grace { until: 190 }));
+    assert_eq!(watch(175), Ok(Grace { until: 190 }));
+    assert_eq!(fleet.stop_if_idle(t, 190), Err(Reason::InUse));
+    assert_eq!(watch(190), Ok(Ready));
+    assert_eq!(fleet.cleanup(t, true, 190), Err(Reason::InUse));
+    fleet.cancel_watch(t, 190).unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let fleet = simulate(&db);
+    assert_eq!(fleet.stop_if_idle(t, 191), Err(Reason::InUse));
+    for at in [200, 215, 230] {
+        fleet.observe(t, &sample(at), true, at).unwrap();
+    }
+    assert_eq!(fleet.stop_if_idle(t, 230).unwrap().status, Retired);
+}
+
+#[test]
+fn changed_evidence_after_intent_fences_placement_until_explicit_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = Database::open(&path).unwrap();
+    let owner = open(&db);
+    let fleet = simulate(&db);
+    let op = Uuid::new_v4();
+    let t = &fleet
+        .allocate(&owner, &[op], request(), 20)
+        .unwrap()
+        .allocations[0]
+        .target;
+    let sql = Connection::open(&path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER cancel AFTER UPDATE OF retiring ON temporary_operations
+        BEGIN UPDATE retirement_watch SET observation=NULL; END;",
+    )
+    .unwrap();
+    fleet.observe(t, &idle(t, 30, &[]), false, 30).unwrap();
+    assert_eq!(fleet.cleanup(t, true, 30), Err(Reason::InUse));
+    assert_eq!(fleet.inventory(&owner, 30).unwrap()[0].status, Retiring);
+    assert_eq!(
+        fleet.destination(&owner, op, 1, 31),
+        Err(Reason::NotRunning)
+    );
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let fleet = simulate(&db);
+    assert_eq!(fleet.reconcile(&owner, op, 31).unwrap().status, Active);
+    assert_eq!(fleet.cleanup(t, true, 31), Err(Reason::InUse));
 }

@@ -1,3 +1,5 @@
+mod common;
+use common::idle;
 use std::{path::Path, sync::Barrier, thread};
 use t3fleet_core::{
     Isolation, Kind, Money, Pin, PlacementState as State, Rate, Reason, Requirements,
@@ -142,16 +144,24 @@ fn explicit_policy_lifetime_and_failed_writes_guard_the_whole_placement() {
         db.schedule(job(3), 41).unwrap().placement.state,
         State::Queued(Reason::Deadline)
     );
+    assert!(db.outstanding_leases().unwrap().is_empty());
+    let fleet = SimulatedFleet::new(&db, Kind::Boat, "test").unwrap();
+    let target = &fleet.inventory(&policy().owner, 59).unwrap()[0].target;
+    assert_eq!(
+        fleet.observe(target, &idle(target, 59, &[]), false, 59),
+        Err(Reason::InUse)
+    );
     assert_eq!(
         db.schedule(job(3), 60).unwrap().placement.state,
         State::Queued(Reason::BudgetReview)
     );
-    assert!(db.outstanding_leases().unwrap().is_empty());
-    let fleet = SimulatedFleet::new(&db, Kind::Boat, "test").unwrap();
-    let target = &fleet.inventory(&policy().owner, 60).unwrap()[0].target;
+    db.schedule(request(3, Action::Cancel), 60).unwrap();
+    fleet
+        .observe(target, &idle(target, 60, &[]), false, 60)
+        .unwrap();
     fleet.cleanup(target, true, 60).unwrap();
     assert_eq!(
-        db.schedule(job(3), 91).unwrap().placement.state,
+        db.schedule(job(4), 91).unwrap().placement.state,
         State::Queued(Reason::Deadline)
     );
 }
@@ -321,4 +331,61 @@ fn pin_and_submission_intent_survive_reopen_and_block_early_release() {
     host.export(&job, &w.revision).unwrap();
     reopened.release_lease(lease.request.scope(), 17).unwrap();
     assert!(!reopened.schedule(begin(), 18).unwrap().dispatch_permit);
+}
+
+#[test]
+fn even_a_brief_lease_during_grace_requires_a_new_idle_window() {
+    use t3fleet_local::temporary::Watch;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fleet.sqlite");
+    let db = open(&path);
+    let owner = policy().owner;
+    let price = Money {
+        currency: "USD".into(),
+        micros: 10,
+    };
+    let _ = db
+        .open_run(
+            RunBudget {
+                owner: owner.clone(),
+                max_resources: 1,
+                duration_secs: 300,
+                limit: price.clone(),
+            },
+            10,
+        )
+        .unwrap();
+    let fleet = SimulatedFleet::new(&db, Kind::Boat, "test").unwrap();
+    let target = &fleet
+        .allocate(
+            &owner,
+            &[Uuid::new_v4()],
+            ReservationRequest {
+                provider: Kind::Boat,
+                account: "test".into(),
+                duration_secs: 300,
+                rate: Some(Rate {
+                    price,
+                    unit_secs: 300,
+                }),
+            },
+            10,
+        )
+        .unwrap()
+        .allocations[0]
+        .target;
+    let observe = |at, last| {
+        let mut sample = idle(target, at, &[]);
+        sample.last_activity = last;
+        fleet.observe(target, &sample, true, at)
+    };
+    assert_eq!(observe(70, 10), Ok(Watch::Grace { until: 100 }));
+    assert_eq!(observe(85, 10), Ok(Watch::Grace { until: 100 }));
+    let other = open(&path);
+    let lease = other.schedule(job(3), 86).unwrap().lease.unwrap();
+    assert_eq!(fleet.stop_if_idle(target, 100), Err(Reason::InUse));
+    other.schedule(request(3, Action::Cancel), 101).unwrap();
+    other.release_lease(lease.request.scope(), 101).unwrap();
+    assert_eq!(observe(102, 10), Err(Reason::InUse));
+    assert_eq!(observe(161, 101), Ok(Watch::Grace { until: 191 }));
 }

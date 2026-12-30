@@ -1,5 +1,7 @@
 //! Explicit, local-only temporary resources. No CLI or wake adapter participates.
 mod provider;
+mod watchdog;
+pub use watchdog::{Evidence, Watch};
 
 use crate::{
     Database,
@@ -89,6 +91,11 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             retiring INTEGER NOT NULL DEFAULT 0
         ) STRICT;
         CREATE INDEX IF NOT EXISTS temporary_run ON temporary_operations(run_id);
+        CREATE TABLE IF NOT EXISTS retirement_watch(
+            operation TEXT PRIMARY KEY NOT NULL REFERENCES temporary_operations(operation),
+            observed_at INTEGER NOT NULL,
+            observation TEXT
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS simulated_resources(
             operation TEXT PRIMARY KEY NOT NULL REFERENCES temporary_operations(operation),
             target TEXT NOT NULL,
@@ -388,6 +395,15 @@ impl SimulatedFleet<'_> {
                     let _ = record(db, &mut run, id, ConfirmUnused, now)?;
                 }
                 (Status::Creating | Status::Active | Status::Retiring, Some(receipt)) => {
+                    if item.status == Status::Retiring && receipt.retired_at.is_none() {
+                        // No provider mutation. Fence out the interrupted caller before reopening.
+                        watchdog::invalidate(db, id, now)?;
+                        db.execute(
+                            "UPDATE temporary_operations SET retiring=0 WHERE operation=?1",
+                            [id.to_string()],
+                        )
+                        .map_err(storage)?;
+                    }
                     let key = item.target.key;
                     let _ = record(db, &mut run, id, Bind(key.clone()), now)?;
                     let event = |report| Observe {
@@ -436,8 +452,7 @@ impl SimulatedFleet<'_> {
         })
     }
 
-    /// Confirm only after verifying that all work has ended. A failed or lost
-    /// retirement reply leaves the intent in the inventory until reconciled.
+    /// Manual confirmation requires a fresh, explicit manual observation.
     pub fn cleanup(
         &self,
         target: &Target,
@@ -447,62 +462,49 @@ impl SimulatedFleet<'_> {
         if !confirmed {
             return Err(Reason::Declined);
         }
+        self.shutdown(target, false, now)
+    }
+
+    /// A host must opt in on every observation through the entire grace period.
+    pub fn stop_if_idle(&self, target: &Target, now: u64) -> Result<Allocation, Reason> {
+        self.shutdown(target, true, now)
+    }
+
+    fn shutdown(&self, target: &Target, automatic: bool, now: u64) -> Result<Allocation, Reason> {
         let id = target.operation;
-        let validate = |db: &Connection| {
-            let run = scoped(db, &target.owner)?;
-            let item = find(db, &run, id, now)?;
-            if item.target != *target {
-                return Err(Reason::IdentityMismatch);
+        let token = self.db.transaction(|db| {
+            let (item, receipt) = self.exact(db, target, now)?;
+            if item.status == Status::Retired && receipt.retired_at.is_some() {
+                return Ok(None);
             }
-            let receipt = self.inspect(db, target)?.ok_or(Reason::UnknownOutcome)?;
-            if !matches!(
-                item.status,
-                Status::Active | Status::Retiring | Status::Retired
-            ) {
+            if item.status != Status::Active || receipt.retired_at.is_some() {
                 return Err(Reason::UnknownOutcome);
             }
-            if receipt.retired_at.is_none() {
-                check_registry(db, &Database::load_registry(db)?)?;
-                if Database::outstanding(db)?.iter().any(|l| {
-                    l.request.key == target.key || l.request.environment == target.environment
-                }) {
-                    return Err(Reason::InUse);
-                }
-                crate::source::check_retirement(db, target)?;
-                let activity = run.activity(now);
-                let r = activity
-                    .reservations
-                    .iter()
-                    .find(|r| r.id == id)
-                    .ok_or(Reason::Storage)?;
-                if now < receipt.created_at.saturating_add(r.runtime_secs) {
-                    return Err(Reason::InvalidInput);
-                }
-            }
-            Ok(item)
-        };
-        let item = self.db.transaction(|db| {
-            let item = validate(db)?;
-            if item.status == Status::Active
-                && db
-                    .execute(
-                        "UPDATE temporary_operations SET retiring=1 WHERE operation=?1",
-                        [id.to_string()],
-                    )
-                    .map_err(storage)?
-                    != 1
+            let token = watchdog::authorize(db, target, receipt.created_at, automatic, now)?;
+            if db
+                .execute(
+                    "UPDATE temporary_operations SET retiring=1 WHERE operation=?1",
+                    [id.to_string()],
+                )
+                .map_err(storage)?
+                != 1
             {
                 return Err(Reason::Storage);
             }
-            Ok(item)
+            Ok(Some(token))
         })?;
-        if item.status == Status::Retired {
-            return Ok(item);
+        if let Some(token) = token {
+            self.db.transaction(|db| {
+                let (item, receipt) = self.exact(db, target, now)?;
+                if item.status != Status::Retiring
+                    || receipt.retired_at.is_some()
+                    || watchdog::authorize(db, target, receipt.created_at, automatic, now)? != token
+                {
+                    return Err(Reason::Cancelled);
+                }
+                self.retire(db, target, now)
+            })?;
         }
-        self.db.transaction(|db| {
-            validate(db)?;
-            self.retire(db, target, now)
-        })?;
         self.reconcile(&target.owner, id, now)
     }
 }

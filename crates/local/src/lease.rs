@@ -58,6 +58,13 @@ pub(super) fn insert(db: &Connection, lease: &Lease) -> Result<(), Reason> {
     if changed != 1 {
         return Err(Reason::Storage);
     }
+    // Even a lease acquired and released entirely between samples breaks grace.
+    db.execute(
+        "UPDATE retirement_watch SET observation=NULL WHERE operation IN
+        (SELECT operation FROM temporary_operations WHERE resource=?1 OR environment=?2)",
+        params![lease.request.key.resource, lease.request.environment],
+    )
+    .map_err(storage)?;
     Ok(())
 }
 

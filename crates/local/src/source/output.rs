@@ -56,21 +56,29 @@ pub(crate) fn check_release(db: &Connection, id: Uuid) -> Result<(), Reason> {
 }
 
 /// A lost or corrupted export blocks retirement even after lease release.
-pub(crate) fn check_retirement(db: &Connection, target: &Target) -> Result<(), Reason> {
+pub(crate) fn check_retirement(
+    db: &Connection,
+    target: &Target,
+) -> Result<std::collections::BTreeSet<Uuid>, Reason> {
+    let mut jobs = std::collections::BTreeSet::new();
     let mut stmt = db
-        .prepare("SELECT workspace FROM source_jobs WHERE operation=?1")
+        .prepare("SELECT job_id, workspace FROM source_jobs WHERE operation=?1")
         .map_err(storage)?;
     let rows = stmt
-        .query_map([target.operation.to_string()], |r| r.get::<_, String>(0))
+        .query_map([target.operation.to_string()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .map_err(storage)?;
     for row in rows {
-        let w: Workspace = serde_json::from_str(&row.map_err(storage)?).map_err(storage)?;
-        if w.job.target != *target {
+        let (id, json) = row.map_err(storage)?;
+        let w: Workspace = serde_json::from_str(&json).map_err(storage)?;
+        if w.job.target != *target || w.job.job_id.to_string() != id {
             return Err(Reason::IdentityMismatch);
         }
         retained(db, &w)?;
+        jobs.insert(w.job.job_id);
     }
-    Ok(())
+    Ok(jobs)
 }
 
 fn lineage(repo: &Repository, base: &str, head: &str) -> Result<Vec<Oid>, Reason> {

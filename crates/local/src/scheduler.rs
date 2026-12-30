@@ -177,6 +177,14 @@ impl Database {
                 _ => return Err(Reason::InUse),
             }
             if prior.as_ref() != Some(&p) {
+                if matches!(p.state, State::Queued(_)) {
+                    db.execute(
+                        "UPDATE retirement_watch SET observation=NULL WHERE operation IN
+                        (SELECT operation FROM temporary_operations WHERE run_id=?1)",
+                        [p.owner.run_id.to_string()],
+                    )
+                    .map_err(storage)?;
+                }
                 let changed = db
                     .execute(
                         "INSERT INTO scheduled_jobs(job_id, placement) VALUES(?1, ?2)
@@ -291,6 +299,45 @@ pub(super) fn check_workspace(p: &Placement, lease: &Lease, w: &Workspace) -> Re
 pub(super) fn check_finished(db: &Connection, id: Uuid) -> Result<(), Reason> {
     if lookup(db, id)?.is_some_and(|p| matches!(p.state, State::Placed | State::Submitting)) {
         return Err(Reason::InUse);
+    }
+    Ok(())
+}
+
+/// Ready, unassigned work in this run may still need the slot. A submitted
+/// job additionally needs its workspace, verified pack and T3 end evidence.
+pub(super) fn check_retirement(
+    db: &Connection,
+    target: &temporary::Target,
+    idle_since: u64,
+) -> Result<(), Reason> {
+    let mut stmt = db
+        .prepare("SELECT placement FROM scheduled_jobs WHERE operation=?1 OR operation IS NULL")
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([target.operation.to_string()], |r| r.get::<_, String>(0))
+        .map_err(storage)?;
+    for row in rows {
+        let p: Placement = serde_json::from_str(&row.map_err(storage)?).map_err(storage)?;
+        if p.operation.is_none() {
+            if p.owner == target.owner && matches!(p.state, State::Queued(_)) {
+                return Err(Reason::InUse);
+            }
+            continue;
+        }
+        let lease = lease::lookup(db, p.job_id)?.ok_or(Reason::Storage)?;
+        if lease.request.key != target.key
+            || lease.request.environment != target.environment
+            || lease.released_at.is_none_or(|at| at > idle_since)
+            || p.owner != target.owner
+            || matches!(
+                p.state,
+                State::Placed | State::Submitting | State::Queued(_)
+            )
+            || (p.state == State::Submitted
+                && source::lookup(db, p.job_id)?.is_none_or(|w| w.job.target != *target))
+        {
+            return Err(Reason::InUse);
+        }
     }
     Ok(())
 }

@@ -1,3 +1,5 @@
+mod common;
+use common::idle;
 use git2::{Oid, Repository, Signature};
 use std::{
     fs,
@@ -177,6 +179,9 @@ fn require_exact_active_destination_lease_and_repository() {
     assert_eq!(prepare(&wrong), Err(Reason::IdentityMismatch));
     assert!(run.with_repo(Some(&run.work)).is_err());
     let fleet = SimulatedFleet::new(&run.db, Kind::Boat, "account").unwrap();
+    fleet
+        .observe(&other.target, &idle(&other.target, 21, &[]), false, 21)
+        .unwrap();
     fleet.cleanup(&other.target, true, 21).unwrap();
     assert_eq!(prepare(other), Err(Reason::NotRunning));
     assert!(run.db.outstanding_leases().unwrap().is_empty());
@@ -367,6 +372,14 @@ fn lost_export_receipt_recovers_without_the_writer_and_protects_retirement() {
     fs::write(&w.artifact, &bytes).unwrap();
     run.db.release_lease(scope(job), 40).unwrap();
     let fleet = SimulatedFleet::new(&run.db, Kind::Boat, "account").unwrap();
+    let t = &job.target;
+    assert_eq!(
+        fleet.observe(t, &idle(t, 40, &[]), false, 40),
+        Err(Reason::InUse)
+    );
+    fleet
+        .observe(t, &idle(t, 41, &[job.job_id]), false, 41)
+        .unwrap();
     fs::remove_file(&w.artifact).unwrap();
     assert_eq!(fleet.cleanup(&job.target, true, 41), Err(Reason::Storage));
     fs::write(&w.artifact, &bytes).unwrap();

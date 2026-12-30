@@ -22,7 +22,7 @@ use t3fleet_local::{
     scheduler::SimulationPolicy,
     socket::Listener,
     source::{Input, Job, SourceHost, Workspace},
-    temporary::{SimulatedFleet, Status, Target},
+    temporary::{Evidence, SimulatedFleet, Status, Target},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -530,6 +530,24 @@ async fn three_destinations_two_parallel_writers_and_one_independent_test() {
     let inventory = fleet.inventory(&owner, now()).unwrap();
     assert_eq!(inventory.len(), 3);
     for item in inventory {
+        let at = now();
+        let sample = Evidence {
+            target: item.target.clone(),
+            verified: true,
+            activity_at: at,
+            tasks_at: at,
+            last_activity: at,
+            connections: 0,
+            running: 0,
+            pending: 0,
+            finished_jobs: [&backend, &frontend, &held, &test]
+                .into_iter()
+                .filter(|w| w.job.target == item.target)
+                .map(|w| w.job.job_id)
+                .collect(),
+            expires: Some(at + 300),
+        };
+        fleet.observe(&item.target, &sample, false, at).unwrap();
         assert_eq!(
             fleet.cleanup(&item.target, true, now()).unwrap().status,
             Status::Retired
