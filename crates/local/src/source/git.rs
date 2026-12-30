@@ -56,7 +56,11 @@ pub(super) fn origin(path: &Path) -> Result<Repository, Reason> {
         return Err(Reason::IdentityMismatch);
     }
     let repo = Repository::open(path).map_err(invalid)?;
-    if repo.workdir() != Some(path) || (repo.path() != git && !repo.is_worktree()) {
+    // libgit2 returns Windows paths without the extended-length prefix.
+    let workdir = repo.workdir().ok_or(Reason::IdentityMismatch)?;
+    if workdir.canonicalize().map_err(storage)? != path
+        || (!repo.is_worktree() && repo.path().canonicalize().map_err(storage)? != git)
+    {
         return Err(Reason::IdentityMismatch);
     }
     Ok(repo)
@@ -171,11 +175,13 @@ pub(super) fn clean(
     {
         return Err(Reason::InUse);
     }
+    let workdir = repo
+        .workdir()
+        .ok_or(Reason::IdentityMismatch)?
+        .canonicalize()
+        .map_err(storage)?;
     for entry in files(repo, id)?.iter() {
-        let path = repo
-            .workdir()
-            .unwrap()
-            .join(std::str::from_utf8(&entry.path).map_err(invalid)?);
+        let path = workdir.join(std::str::from_utf8(&entry.path).map_err(invalid)?);
         if path.canonicalize().map_err(storage)? != path
             || !path.is_file()
             || Oid::hash_file(git2::ObjectType::Blob, &path).map_err(storage)? != entry.id
