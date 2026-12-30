@@ -291,11 +291,16 @@ async fn three_destinations_two_parallel_writers_and_one_independent_test() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let [origin, _, _, t3] = ["origin", "work", "outputs", "t3"].map(|name| {
+    let [origin, _, _, t3, tasks] = ["origin", "work", "outputs", "t3", "tasks"].map(|name| {
         let path = dir.join(name);
         fs::create_dir(&path).unwrap();
         path
     });
+    // T3's current task states are separate from immutable dispatch receipts.
+    let record_task = |job: &Job, state: &str| {
+        let path = tasks.join(job.job_id.to_string());
+        fs::write(path, serde_json::to_vec(&(job, state)).unwrap()).unwrap();
+    };
     git(&origin, &["init", "-q"]);
     let base = commit(&origin, "base", "base\n");
     let owner = RunOwner {
@@ -393,8 +398,11 @@ async fn three_destinations_two_parallel_writers_and_one_independent_test() {
         .map(|(w, file, data)| {
             let ready = &barrier;
             s.spawn(move || {
+                record_task(&w.job, "running");
                 ready.wait();
-                commit(&w.directory, file, data)
+                let head = commit(&w.directory, file, data);
+                record_task(&w.job, "finished");
+                head
             })
         })
         .map(|t| t.join().unwrap())
@@ -466,6 +474,7 @@ async fn three_destinations_two_parallel_writers_and_one_independent_test() {
         .await;
     assert!(!offline.action("begin_submission").await.dispatch_permit);
     assert!(!t3.join(unreachable.to_string()).exists());
+    record_task(&held.job, "never_started");
     host.export(&held.job, &base).unwrap();
     offline.release().await;
     assert_eq!(
@@ -512,6 +521,43 @@ async fn three_destinations_two_parallel_writers_and_one_independent_test() {
         false,
     )
     .await;
+    record_task(&test.job, "accepted");
+    let sample = |target: &Target, at, last_activity| {
+        let mut sample = Evidence {
+            target: target.clone(),
+            verified: true,
+            activity_at: at,
+            tasks_at: at,
+            last_activity,
+            connections: 0,
+            running: 0,
+            pending: 0,
+            finished_jobs: Default::default(),
+            expires: Some(last_activity + 300),
+        };
+        for file in fs::read_dir(&tasks).unwrap() {
+            let bytes = fs::read(file.unwrap().path()).unwrap();
+            let (job, state): (Job, &str) = serde_json::from_slice(&bytes).unwrap();
+            if job.target != *target {
+                continue;
+            }
+            match state {
+                "accepted" => sample.pending += 1,
+                "running" => sample.running += 1,
+                "finished" | "never_started" => {
+                    sample.finished_jobs.insert(job.job_id);
+                }
+                _ => panic!("unknown T3 state"),
+            }
+        }
+        sample
+    };
+    let target = &test.job.target;
+    let accepted_at = now();
+    let accepted = sample(target, accepted_at, accepted_at);
+    assert_eq!(accepted.pending, 1);
+    assert!(accepted.finished_jobs.is_empty());
+    record_task(&test.job, "running");
     let status = Command::new("python3")
         .env_clear()
         .current_dir(&test.directory)
@@ -532,31 +578,18 @@ async fn three_destinations_two_parallel_writers_and_one_independent_test() {
     // Drive the local Boat pilot with a deterministic clock. Collect both
     // activity and T3 end evidence for each exact destination every 15s.
     let finished = now();
-    let sample = |target: &Target, at| Evidence {
-        target: target.clone(),
-        verified: true,
-        activity_at: at,
-        tasks_at: at,
-        last_activity: finished,
-        connections: 0,
-        running: 0,
-        pending: 0,
-        finished_jobs: [&backend, &frontend, &held, &test]
-            .into_iter()
-            .filter(|w| w.job.target == *target)
-            .map(|w| w.job.job_id)
-            .collect(),
-        expires: Some(finished + 300),
-    };
-    // A submitted job and released lease still need T3 completion evidence.
-    let target = &test.job.target;
-    let mut missing = sample(target, finished);
-    missing.finished_jobs.clear();
+    // Withhold the terminal T3 update even after the test exits and Fleet
+    // releases its lease. The independent task record still vetoes stop.
+    let sample = |target: &Target, at| sample(target, at, finished);
+    let running = sample(target, finished);
+    assert_eq!(running.running, 1);
+    assert!(running.finished_jobs.is_empty());
     assert_eq!(
-        fleet.observe(target, &missing, false, finished),
+        fleet.observe(target, &running, false, finished),
         Err(Reason::InUse)
     );
     assert_eq!(fleet.cleanup(target, true, finished), Err(Reason::InUse));
+    record_task(&test.job, "finished");
     let stop = finished + 90;
     for at in [finished + 60, finished + 75, stop] {
         for item in &inventory {
