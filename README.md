@@ -22,7 +22,7 @@ Quit the earlier app from its tray menu before launching T3 Fleet. Closing its w
 
 On first launch, Fleet copies the previous registry into `dev.t3fleet.desktop/fleet.sqlite` under local app data. The copy includes machine settings, automatic wake permissions, mappings and outstanding requests. The earlier database stays in place. Changes made in either version after migration do not sync. Review the imported settings before connecting agents. Keep the old files until you have verified the new setup.
 
-Replace the previous MCP registration and skill with `t3fleet` as described above. For a headless host, stop the old coordinator, reuse its private state directory and set `T3FLEET_SOCKET_DIR` for Linux clients. Fleet reserves the earlier endpoint to prevent simultaneous coordination. The MCP tools remain `sandbox_list` and `sandbox_prepare`.
+Replace the previous MCP registration and skill with `t3fleet` as described above. For a headless host, stop the old coordinator, reuse its private state directory and set `T3FLEET_SOCKET_DIR` for Linux clients. Fleet reserves the earlier endpoint to prevent simultaneous coordination. Update the bridge, coordinator and skill together. Every `sandbox_prepare` call requires `expected_key` and `expected_environment` from the original `sandbox_list` machine. Use `action: "poll"` to observe a ticket. A missing ticket requires manual reconciliation.
 
 ## Build
 
@@ -49,6 +49,6 @@ The bridge test uses two real MCP processes, an isolated home directory and a si
 
 ## Optional integrations
 
-- [Dispatch module](optional/dispatch.mjs) provides opt-in pre-dispatch callbacks for a trusted host. The installed T3 tool surface has no confirmed pre-dispatch hook. No transparent interception or proxy is installed.
+- [Dispatch module](optional/dispatch.mjs) provides opt-in pre-dispatch callbacks for a trusted host. Hosts using `dispatchOnce` must pair their durable `claim(id)` with `release(id)` for failures before submission. After a delegation attempt the claim stays in place for reconciliation. The installed T3 tool surface has no confirmed pre-dispatch hook. No transparent interception or proxy is installed.
 - [Watchdog module](optional/watchdog.mjs) evaluates timestamped activity and timer observations, then requests review after an uninterrupted grace period. It has no power command or remote deployment.
 - `t3fleet --headless <private-absolute-directory>` starts a separate local coordinator for a dedicated authorized host. It requires its own sessions, T3 links and registry. On Windows it shares the per-user pipe namespace with the tray, so use one mode at a time. Linux uses a private mode-0700 directory and `T3FLEET_SOCKET_DIR` for its local bridge. No network listener is exposed. A first-run `bootstrap.json` may contain `machines` and `mappings` matching the Rust model. Only completed, explicitly automatic machines are accepted. Do not run two independent coordinators for the same physical machine.

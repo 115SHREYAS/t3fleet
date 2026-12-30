@@ -14,7 +14,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("host directory must be absolute".into());
     }
     #[cfg(unix)]
-    let listener = t3fleet_local::socket::Listener::bind(&dir)?;
+    let listener = t3fleet_local::socket::Listener::bind(&dir).await?;
     #[cfg(windows)]
     let listener = t3fleet_local::pipe::Listener::bind()?;
     let db = Database::open_registry(&dir, &dir)?;

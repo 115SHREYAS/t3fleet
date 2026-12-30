@@ -60,7 +60,7 @@ Ship `ensure_ready(machine, project, revision?)` as a shared T3 skill and two MC
 | Interface | Result |
 | --- | --- |
 | sandbox_list(project?) | Passive cached machines, mappings, setup, times and policy |
-| sandbox_prepare(machine, project, request_id) | Actual work after a valid link is unreachable. Running, waiting with operation ID, or actionable refusal. Repeat to observe the same operation |
+| sandbox_prepare(machine, origin, project, expected_key, expected_environment, request_id, action, runtime_secs) | Actual work after a valid link is unreachable. Running, waiting with operation ID, or actionable refusal. Use `action: "poll"` with the original UUID to observe the operation. Reconcile `missing_ticket` manually |
 | ensure_ready in the skill | Verified environment and project IDs, source status and whether a wake was shared. Only T3 can declare readiness |
 | delegate_task in T3 | One actual task per intended job and stable client request ID |
 

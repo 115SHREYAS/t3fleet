@@ -6,6 +6,7 @@ import time
 import uuid
 import tempfile
 import select
+import socket
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -62,8 +63,12 @@ esac
         def start():
             host = spawn(binaries / "t3fleet", "--headless", tmp)
             for _ in range(100):
-                if (home / "fleet.sock").exists() and not (home / "bootstrap.json").exists():
-                    return host
+                if host.poll() is not None:
+                    break
+                if not (home / "bootstrap.json").exists():
+                    with socket.socket(socket.AF_UNIX) as sock:
+                        if sock.connect_ex(str(home / "fleet.sock")) == 0:
+                            return host
                 time.sleep(0.02)
             raise RuntimeError("headless startup failed")
         host = start()
@@ -91,8 +96,16 @@ esac
         for n in range(20):
             assert tool(n%2, "sandbox_list", {})["result"] == "cached"
         assert not (home / "calls").exists()
-        args = [dict(machine="test", origin="here", project=x["project"], request_id=str(uuid.uuid4()), runtime_secs=100) for x in maps]
-        def poll(i, action="prepare"):
+        args = [dict(machine="test", origin="here", project=x["project"], request_id=str(uuid.uuid4()),
+                     expected_key=machine["key"], expected_environment=machine["environment"], runtime_secs=100) for x in maps]
+        if mode == "share":
+            for change in (dict(expected_environment="other"), dict(expected_key=dict(machine["key"], resource="bx_other"))):
+                reply = tool(0, "sandbox_prepare", dict(args[0], action="prepare", **change))
+                assert reply == dict(result="blocked", data="identity_mismatch"), reply
+            reply = tool(0, "sandbox_prepare", dict(args[0], action="poll"))
+            assert reply == dict(result="blocked", data="missing_ticket"), reply
+            assert not (home / "calls").exists()
+        def poll(i, action="poll"):
             r = tool(i, "sandbox_prepare", dict(args[i], action=action))
             assert r["result"] == "ticket", r
             return r["data"]
@@ -103,7 +116,7 @@ esac
         if mode == "budget":
             for a in args:
                 a["runtime_secs"] = 2000
-        a, b = poll(0), poll(1)
+        a, b = poll(0, "prepare"), poll(1, "prepare")
         assert a["operation"] == b["operation"] and a["id"] != b["id"] and b["shared"]
         if mode in ("cancel", "both"):
             poll(0, "cancel")
@@ -118,10 +131,6 @@ esac
         def restart():
             host.terminate()
             host.wait(timeout=3)
-            # A terminated Unix listener leaves a socket. Remove only this fixture's
-            # socket after the process has exited, preserving the original journal.
-            (home / "fleet.sock").unlink(missing_ok=True)
-            (home / "wake.sock").unlink(missing_ok=True)
             start()
 
         def settled(i):
@@ -147,7 +156,7 @@ esac
             restart()
         if mode in ("crash", "lost"):
             args[0]["request_id"] = str(uuid.uuid4())
-            poll(0)
+            poll(0, "prepare")
             wait_for(lambda: settled(0))
             assert poll(0)["phase"]["reason"] == "unknown_outcome"
             assert wakes() == 1

@@ -250,6 +250,18 @@ impl Coordinator {
         {
             return Err(Reason::InvalidInput);
         }
+        if r.action == Action::Poll {
+            let state = self.state.lock().map_err(|_| Reason::Storage)?;
+            let t = state
+                .journal
+                .iter()
+                .find(|t| t.id == id)
+                .ok_or(Reason::MissingTicket)?;
+            if t.machine != r.machine || t.project != r.project || t.origin != r.origin {
+                return Err(Reason::IdConflict);
+            }
+            return Ok(Reply::Ticket(t.clone()));
+        }
         let mut launch = None;
         let reply = self.commit(|s| {
             if let Some(t) = s.journal.iter_mut().find(|t| t.id == id) {
@@ -272,6 +284,11 @@ impl Coordinator {
             let entry = s.entry(&r.machine)?;
             if !entry.machine.ready() {
                 return Err(Reason::SetupRequired);
+            }
+            if entry.machine.key != r.expected_key
+                || entry.machine.environment != r.expected_environment
+            {
+                return Err(Reason::IdentityMismatch);
             }
             if !s.mappings.iter().any(|m| r.matches(m)) {
                 return Err(Reason::Unmapped);

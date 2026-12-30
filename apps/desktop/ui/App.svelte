@@ -13,11 +13,12 @@
   let m=$derived(current?.machine)
   let maps=$derived(registry.mappings.filter(p=>p.machine===m?.name))
   let pending=$derived(registry.journal.filter(t=>t.phase.status==='approval').filter((t,i,all)=>all.findIndex(other=>other.operation===t.operation)===i))
-  let error=$state(''), message=$state(''),busy=$state(false),startup=$state(false)
+  let error=$state(''), busy=$state(false),startup=$state(false)
   let machine=$state<Machine>(emptyMachine()), adding=$state(false), editor=$state('')
   let map=$state<Mapping>({machine:'',project:'',origin:'',remote:'',path:'',source:'git'})
   let dialog:HTMLDialogElement
-  let lastProbe=$state('')
+  let providerInputs=$derived(JSON.stringify([machine.name,machine.cli,machine.key]))
+  let lastProbe=$state<{inputs:string,label:string}>()
   async function refresh(){
     try{registry=await read()}catch(e){error=describe(e)}
   }
@@ -28,25 +29,26 @@
   })
   async function execute(action:()=>Promise<unknown>,close=false){
     if(busy)return
-    busy=true;error='';message=''
+    busy=true;error='';lastProbe=undefined
     try{await action();await refresh();if(close)dialog.close()}catch(e){error=describe(e)}finally{busy=false}
   }
   function open(kind:string){
-    message='';error='';editor=kind;dialog.showModal()
+    lastProbe=undefined;error='';editor=kind;dialog.showModal()
   }
   function edit(value?:Machine){
     machine=value?structuredClone($state.snapshot(value)):emptyMachine()
-    adding=!value;lastProbe='';open('machine')
+    adding=!value;open('machine')
   }
   function project(value?:Mapping){
     map=value?structuredClone($state.snapshot(value)):{machine:current?.machine.name??'',project:'',origin:'',remote:'',path:'',source:'git'}
     adding=!value;open('project')
   }
   async function test(){
-    const [key,obs]=await probe(machine)
+    const draft=machine, inputs=providerInputs
+    const [key,obs]=await probe(draft)
+    if(editor!=='machine'||machine!==draft||inputs!==providerInputs)return
     machine.key=key
-    lastProbe=powerLabels[obs.power]+' · '+date(obs.at)
-    message='Provider identity confirmed. Save to keep these IDs.'
+    lastProbe={inputs:providerInputs,label:powerLabels[obs.power]+' · '+date(obs.at)}
   }
   function save(event:SubmitEvent){
     event.preventDefault()
@@ -143,7 +145,7 @@
     {:else}<p class="empty">No requests yet. Opening T3 Fleet never contacts a sandbox.</p>{/each}
   {/if}
 </main>
-<dialog bind:this={dialog} onclose={()=>{editor='';error='';message=''}}>
+<dialog bind:this={dialog} onclose={()=>{editor='';error='';lastProbe=undefined}}>
   <div class="row"><h2>{editor==='machine'?(adding?'Add machine':'Machine setup'):editor==='project'?'Map project':editor==='remove'?'Remove mapping?':'Settings'}</h2>
     <button aria-label="Close" onclick={()=>dialog.close()}><X size={18}/></button></div>
   {#if editor==='settings'}
@@ -169,7 +171,9 @@
         </div>
         <p class="hint"><Info size={16}/> Testing and enabling contact the provider. Ubuntu may start. No sandbox wake command is sent.</p>
         <button type="button" class="outline" disabled={busy} onclick={()=>execute(test)}>Test provider connection</button>
-        {#if lastProbe}<small>{lastProbe}</small>{/if}
+        {#if lastProbe?.inputs===providerInputs}
+          <small role="status">{lastProbe.label} · Provider identity confirmed. Save to keep these IDs.</small>
+        {/if}
         <label>T3 environment ID<input bind:value={machine.environment}/></label>
         <p>Confirm these checks in T3 first. A live T3 connection test can wake a machine.</p>
         <label class="check"><input type="checkbox" bind:checked={machine.service}/> T3 service starts with the machine</label>
@@ -195,5 +199,4 @@
     </form>
   {/if}
   {#if error}<div role="alert">{error}</div>{/if}
-  {#if message}<p role="status">{message}</p>{/if}
 </dialog>

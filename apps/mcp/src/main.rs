@@ -33,7 +33,7 @@ impl Bridge {
         forward(Call::List(filter)).await
     }
     #[tool(
-        description = "Prepare only for actual work after confirming the mapped T3 link is unreachable. Poll the same UUID. Running is power only. Cancel detaches one waiter. Runtime and connected never wake."
+        description = "Prepare only for actual work after confirming the mapped T3 link is unreachable. Supply expected_key and expected_environment from sandbox_list. Use action poll with the original UUID to observe. Running is power only. Cancel detaches one waiter. Runtime and connected never wake."
     )]
     async fn sandbox_prepare(
         &self,

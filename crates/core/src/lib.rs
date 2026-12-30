@@ -20,14 +20,14 @@ pub fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-:@".contains(&b))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Instabox,
     Boat,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Key {
     pub provider: Kind,
     pub account: String,
@@ -144,6 +144,7 @@ pub enum Reason {
     IdentityMismatch,
     ProviderFailed,
     UnknownOutcome,
+    MissingTicket,
     Stopped,
     Cooldown,
     RuntimeUnknown,
@@ -171,9 +172,11 @@ pub struct Filter {
 #[derive(Deserialize, Serialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
-    /// Only after a valid link was confirmed unreachable. Repeat to poll.
+    /// Only after a valid link was confirmed unreachable.
     #[default]
     Prepare,
+    /// Read an existing ticket. Never starts an operation.
+    Poll,
     /// Detach this waiter.
     Cancel,
     /// For a reachable Boat destination, inspect the timer without waking.
@@ -187,6 +190,9 @@ pub struct Request {
     pub machine: String,
     pub project: String,
     pub origin: String,
+    /// Copy the exact machine key and environment from the initial sandbox_list.
+    pub expected_key: Key,
+    pub expected_environment: String,
     /// Stable UUID for this operation, unique per waiter.
     pub request_id: String,
     #[serde(default)]
