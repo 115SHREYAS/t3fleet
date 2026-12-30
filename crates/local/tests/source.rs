@@ -467,9 +467,13 @@ fn select(run: &Run, drop_right: bool) -> String {
     let repo = &run.origin;
     let load = |job| {
         let host = run.host();
-        import(repo, &host.read_output(job).unwrap());
-        let id = host.recovery(job).unwrap().1.unwrap().revision;
-        repo.find_commit(Oid::from_str(&id).unwrap()).unwrap()
+        let bytes = host.read_output(job).unwrap();
+        let receipt = host.recovery(job).unwrap().1.unwrap();
+        let id = Oid::from_str(&receipt.revision).unwrap();
+        if !repo.odb().unwrap().exists(id) {
+            import(repo, &bytes);
+        }
+        repo.find_commit(id).unwrap()
     };
     let a = load(&run.jobs[0]);
     let b = load(&run.jobs[1]);
@@ -619,6 +623,21 @@ fn one_unchanged_writer_permits_only_the_exact_fast_forward() {
         Err(Reason::IdentityMismatch)
     );
     assert_eq!(run.tester(&run.base, &head).unwrap().revision, head);
+}
+
+#[test]
+fn unchanged_writers_can_both_retain_the_same_pack() {
+    let run = Run::new();
+    let host = run.host();
+    for job in &run.jobs[..2] {
+        host.prepare(job, Input::Git(&run.base), 21).unwrap();
+        host.export(job, &run.base).unwrap();
+    }
+    assert_eq!(
+        host.read_output(&run.jobs[0]).unwrap(),
+        host.read_output(&run.jobs[1]).unwrap()
+    );
+    assert_eq!(run.tester(&run.base, &run.base).unwrap().revision, run.base);
 }
 
 #[test]
