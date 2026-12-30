@@ -235,13 +235,19 @@ impl SourceHost<'_> {
         // Recompute in a scratch repository. Neither writer checkouts nor the
         // origin's merge result are proof of what the retained outputs contain.
         let (_dir, repo) = self.stage()?;
-        let import = |job| {
+        let mut imported_digest = None;
+        let mut import = |job| {
             let (w, receipt) = self.recovery(job)?;
             let receipt = receipt.filter(|o| o.verified).ok_or(Reason::InUse)?;
             if w.revision != base || w.writers.is_some() {
                 return Err(Reason::IdentityMismatch);
             }
-            git::unpack(&repo, &read(&w, &receipt)?)?;
+            // Windows cannot replace a pack that libgit2 has mapped.
+            let bytes = read(&w, &receipt)?;
+            if imported_digest != Some(receipt.digest) {
+                git::unpack(&repo, &bytes)?;
+                imported_digest = Some(receipt.digest);
+            }
             repo.find_commit(git::oid(&receipt.revision)?)
                 .map_err(storage)
         };
