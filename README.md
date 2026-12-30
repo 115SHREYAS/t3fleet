@@ -66,7 +66,7 @@ let inventory = fleet.inventory(&owner, now)?;
 - Supply one stable UUID per resource. Fleet reserves the whole batch before the first create. Check each allocation’s status even on retry. `batch.stopped` describes an interruption to this call. Replaying a request reads the current outcomes without creating again. Keep new UUIDs separate from retries.
 - After an interruption or storage error, reopen the same registry and inspect the run inventory. Call `fleet.reconcile(&owner, id, now)` for interrupted operations. This abandons unissued holds, checks issued attempts against the simulator and records observed runtime. Uncertain creations and retirements retain their cleanup obligations. Use the lifecycle API for these reservations, which are protected from direct ledger edits.
 - Only `Active` entries are placement candidates. `fleet.destination(&owner, id, duration_secs, now)` checks the remaining budget and returns the exact simulated key and environment. These stay separate from onboarded machines. The scheduler rechecks the exact receipt inside its assignment transaction.
-- Once work has ended, explicitly confirm `fleet.cleanup(&target, true, now)` against the original target. The simulator charges for the interval through confirmed retirement at the quoted rate. Reconcile a lost reply before retrying cleanup. Preserve the registry and settle open obligations before downgrading.
+- Follow the [retirement and recovery guide](docs/retirement.md). Manual cleanup requires fresh activity and task evidence and stops only. A stopped allocation still holds capacity and incurs simulated charges. Deletion requires a new observation and separate confirmation. Reconcile a lost reply before retrying.
 
 ## Local source simulation
 
@@ -86,7 +86,7 @@ Run the [end-to-end fixture](apps/mcp/tests/feature.rs) on Linux with stable Rus
 cargo test --locked -p t3fleet-mcp --test feature
 ```
 
-The two writers start from the same commit and work concurrently. The fixture loses one submission reply, restarts the clients and coordinator, and reconciles by the original job UUID. It removes the writer checkouts, imports both retained packs and selects a merge commit. The independent tester gets a fresh third destination and runs the frontend against the backend. The test also cancels a queued job, handles an unreachable link, confirms each cleanup explicitly and checks the final bill and remaining holds.
+The two writers start from the same commit and work concurrently. The fixture loses one submission reply, restarts the clients and coordinator, and reconciles by the original job UUID. It removes the writer checkouts, imports both retained packs and selects a merge commit. The independent tester gets a fresh third destination and runs the frontend against the backend. The test also cancels a queued job, handles an unreachable link, exercises cancellable simulated shutdown, confirms each deletion separately and checks residual charges, final bills and remaining holds.
 
 ### Host and T3 responsibilities
 
