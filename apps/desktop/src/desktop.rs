@@ -2,6 +2,7 @@ use std::{sync::Arc, time::Duration};
 use t3fleet_core::{
     Coordinator, Key, Lease, LeaseOwner, Machine, Mapping, Observation, Reason, RunActivity, State,
 };
+use t3fleet_core::{ReadinessTarget, Verification};
 use t3fleet_local::{Database, pipe::Listener};
 use t3fleet_providers::{Cli, trusted_cli};
 use tauri::{
@@ -13,6 +14,56 @@ use tauri_plugin_autostart::ManagerExt;
 use uuid::Uuid;
 
 type Core<'a> = tauri::State<'a, Arc<Coordinator>>;
+
+// Only read the local server's non-secret ID. Settings, credentials and the
+// encrypted connection catalog are neither needed nor evidence of a link.
+fn origin_id() -> Result<String, Reason> {
+    use std::{io::Read, path::PathBuf};
+    let home = std::env::var_os("T3CODE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".t3")))
+        .filter(|p| p.is_absolute())
+        .ok_or(Reason::SetupRequired)?;
+    let mut id = String::new();
+    std::fs::File::open(home.join("userdata/environment-id"))
+        .and_then(|file| file.take(131).read_to_string(&mut id))
+        .map_err(|_| Reason::SetupRequired)?;
+    let id = id.trim_end_matches(['\r', '\n']);
+    if !t3fleet_core::valid_id(id) {
+        return Err(Reason::SetupRequired);
+    }
+    Ok(id.into())
+}
+
+#[tauri::command]
+fn begin_verification(
+    core: Core<'_>,
+    machine: String,
+    key: Key,
+    environment: String,
+) -> Result<Verification, Reason> {
+    core.begin_verification(ReadinessTarget {
+        machine,
+        key,
+        environment,
+        origin: origin_id()?,
+    })
+}
+
+#[tauri::command]
+fn allow_link_read(core: Core<'_>, id: Uuid) -> Result<(), Reason> {
+    core.allow_link_read(id, &origin_id()?)
+}
+
+#[tauri::command]
+fn verification(core: Core<'_>, id: Uuid) -> Result<Verification, Reason> {
+    core.verification(id, &origin_id()?)
+}
+
+#[tauri::command]
+fn end_verification(core: Core<'_>, id: Uuid) -> Result<(), Reason> {
+    core.end_verification(id)
+}
 #[tauri::command]
 fn cached(core: Core<'_>) -> Result<State, Reason> {
     core.snapshot()
@@ -148,6 +199,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            begin_verification,
+            allow_link_read,
+            verification,
+            end_verification,
             cached,
             outstanding_leases,
             run_activity,

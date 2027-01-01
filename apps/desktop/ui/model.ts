@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import {invoke} from '@tauri-apps/api/core'
 
-const key = z.object({provider:z.enum(['instabox','boat']),account:z.string(),resource:z.string()})
+export const key = z.object({provider:z.enum(['instabox','boat']),account:z.string(),resource:z.string()})
 const machine = z.object({ name:z.string(), key, environment:z.string(), enabled:z.boolean(),
   automatic:z.boolean(),cli:z.string(), service:z.boolean(),linked:z.boolean(),login:z.boolean(),
   stable:z.boolean(),allow_snapshot:z.boolean() })

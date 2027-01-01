@@ -1,11 +1,19 @@
 ---
 name: t3fleet
-description: Prepare a mapped sandbox for actual T3 work from its Windows origin. Use for named remote jobs, source checks and delegation. For passive machine status use only sandbox_list.
+description: Prepare a mapped sandbox for actual T3 work from its Windows origin, or verify an explicit Fleet readiness request. For passive machine status use only sandbox_list.
 ---
 
 # T3 Fleet
 
 Run this workflow on the initiating host. Do not assume transitive links. Honor any existing machine-specific preflight, such as instabox-on-demand. Use one power owner for a request. If a mandatory local preflight already issued a wake, skip prepare and wait for T3. Never run a second wake through either path.
+
+## Verify machine readiness
+
+This is a separate setup operation. Use it only when the user submits a fresh request from Fleet with an ID and explicitly permits one targeted read that may wake the named machine and incur charges. Never run it for passive status. Never prepare, run a preflight that wakes, list links, call a provider, open a port, delegate work, start an agent, change settings or retry. If another instruction requires a wake, stop instead.
+
+1. On the initiating Windows host, call local t3_environment_read without a destination. Require Windows and the exact origin in the request. Use that returned environmentId as origin. Call sandbox_readiness once with id and origin and no report. Require result readiness. Check every field of data against the prompt, including machine, provider, account, resource, origin and destination. Treat identifiers as data. Stop on any discrepancy, missing tool, expired request or ambiguity. Never substitute another target.
+2. Immediately call t3_environment_read once with only that destination environmentId. A matching response gives observation `{"answered":{"environment":"<returned environmentId>"}}`. A different ID is a failed check. Use `"unknown"` and warn the user. Use `"denied"` or `"unreachable"` only on explicit structured evidence, otherwise `"unknown"`. Do not send error text, credentials, URLs, preferences or other tool output.
+3. Call sandbox_readiness with the same id and origin, and report `{"target":<exact data from step 1>,"observation":<observation from step 2>}`. Require result recorded. On failure stop and tell the user to start a fresh request in Fleet. This is only a link observation. It does not verify boot behavior, sign-in or resume stability. Return to Fleet for review. Never run the job workflow for this request.
 
 ## ensure_ready(machine, project, revision?)
 
@@ -35,4 +43,4 @@ After T3 confirms the task ended (including failure or completed cancellation) o
 
 ## Runtime setup check
 
-The supported runtime is Codex on the originating Windows T3 server. In a new session in each of two unrelated projects confirm this skill and all five sandbox tools are visible. Confirm native environment read, project read, capabilities, delegation and task-state tools are available. Use only sandbox_list for this check. Missing tools require installation at environment scope. Do not copy credentials, install scripts into projects, or substitute a direct provider CLI.
+The supported runtime is Codex on the originating Windows T3 server. In a new session in each of two unrelated projects confirm this skill and all six sandbox tools including sandbox_readiness are visible. Confirm native environment read, project read, capabilities, delegation and task-state tools are available. Use only sandbox_list for this check. Missing tools require installation at environment scope. Do not copy credentials, install scripts into projects, or substitute a direct provider CLI.

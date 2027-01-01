@@ -5,7 +5,8 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use t3fleet_core::{
-    Call, Filter, LeaseOwner, LeaseRequest, Reason, Reply, Request, ScheduleRequest,
+    Call, Filter, LeaseOwner, LeaseRequest, ReadinessRequest, Reason, Reply, Request,
+    ScheduleRequest,
 };
 
 #[derive(Clone)]
@@ -25,6 +26,16 @@ async fn forward(call: Call) -> Result<CallToolResult, rmcp::ErrorData> {
 }
 #[tool_router]
 impl Bridge {
+    #[tool(
+        description = "Only for an explicit T3 Fleet readiness prompt with wake consent. Read local T3 origin first. Omit report to claim the one-time target, then report one targeted t3_environment_read using that exact target. No power, settings, or permission changes."
+    )]
+    async fn sandbox_readiness(
+        &self,
+        Parameters(request): Parameters<ReadinessRequest>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        forward(Call::Readiness(request)).await
+    }
+
     #[tool(
         description = "Local simulation only. Place a ready job or reconcile its submission by job UUID. T3 verifies access and source before begin_submission. Delegate only on dispatch_permit=true. Never infer refusal from a lost reply."
     )]

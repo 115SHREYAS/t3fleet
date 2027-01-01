@@ -3,6 +3,8 @@
   import { invoke } from '@tauri-apps/api/core'
   import { Monitor, FolderGit2, History, Pause, Play, Settings, Plus, ChevronRight, Server, Pencil, Trash2, X, ShieldCheck, Radio, Power, Clock3, Info } from '@lucide/svelte'
   import RunActivity from './RunActivity.svelte'
+  import Readiness from './Readiness.svelte'
+  import {identity,clearChecks} from './readiness'
   import {readRuns,type RunActivity as Run} from './budgets'
   import icon from '../icons/icon.png'
   import { read,readLeases,releaseLease,review,type Lease,probe,configure,signIn,setup,date,powerLabels,activity,describe,active,emptyMachine,type Machine,type Mapping,type Snapshot } from './model'
@@ -22,6 +24,7 @@
   let map=$state<Mapping>({machine:'',project:'',origin:'',remote:'',path:'',source:'git'})
   let dialog:HTMLDialogElement
   let providerInputs=$derived(JSON.stringify([machine.name,machine.cli,machine.key]))
+  let saved=$derived(!adding&&registry.machines.some(e=>identity(e.machine)===identity(machine)))
   let lastProbe=$state<{inputs:string,label:string}>()
   async function refresh(){
     try{registry=await read()}catch(e){error=describe(e)}
@@ -57,6 +60,7 @@
     const draft=machine, inputs=providerInputs
     const [key,obs]=await probe(draft)
     if(editor!=='machine'||machine!==draft||inputs!==providerInputs)return
+    if(identity({...machine,key})!==identity(machine))clearChecks(machine)
     machine.key=key
     lastProbe={inputs:providerInputs,label:powerLabels[obs.power]+' · '+date(obs.at)}
   }
@@ -213,33 +217,31 @@
     <form onsubmit={save}>
       {#if editor==='machine'}
         <div class="pair">
-          <label>Machine name<input required disabled={!adding} bind:value={machine.name}/></label>
-          <label>Provider<select disabled={!adding} bind:value={machine.key.provider}><option value="instabox">InstaBox</option><option value="boat">Boat</option></select></label>
+          <label>Machine name<input required disabled={!adding} oninput={()=>clearChecks(machine)} bind:value={machine.name}/></label>
+          <label>Provider<select disabled={!adding} onchange={()=>clearChecks(machine)} bind:value={machine.key.provider}><option value="instabox">InstaBox</option><option value="boat">Boat</option></select></label>
         </div>
         {#if machine.key.provider==='instabox'}
           <label>Ubuntu CLI path<input placeholder="/home/user/.local/bin/instabox" bind:value={machine.cli}/></label>
         {:else}<p>Uses the signed-in Boat CLI in your Windows profile. Include the sandbox ID below.</p>{/if}
         <div class="pair">
-          <label>Resource ID<input placeholder="Resolve from name" bind:value={machine.key.resource}/></label>
-          <label>Account or org ID<input placeholder="Resolve from metadata" bind:value={machine.key.account}/></label>
+          <label>Resource ID<input placeholder="Resolve from name" oninput={()=>clearChecks(machine)} bind:value={machine.key.resource}/></label>
+          <label>Account or org ID<input placeholder="Resolve from metadata" oninput={()=>clearChecks(machine)} bind:value={machine.key.account}/></label>
         </div>
         <p class="hint"><Info size={16}/> Testing and enabling contact the provider. Ubuntu may start. No sandbox wake command is sent.</p>
         <button type="button" class="outline" disabled={busy} onclick={()=>execute(test)}>Test provider connection</button>
         {#if lastProbe?.inputs===providerInputs}
           <small role="status">{lastProbe.label} · Provider identity confirmed. Save to keep these IDs.</small>
         {/if}
-        <label>T3 environment ID<input bind:value={machine.environment}/></label>
-        <p>Confirm these checks in T3 first. A live T3 connection test can wake a machine.</p>
-        <label class="check"><input type="checkbox" bind:checked={machine.service}/> T3 service starts with the machine</label>
-        <label class="check"><input type="checkbox" bind:checked={machine.linked}/> Linked from this Windows host</label>
-        <label class="check"><input type="checkbox" bind:checked={machine.login}/> Agent sign-in verified</label>
-        <label class="check"><input type="checkbox" bind:checked={machine.stable}/> Destination address survives resume</label>
+        <label>T3 environment ID<input oninput={()=>clearChecks(machine)} bind:value={machine.environment}/></label>
+        {#key identity(machine)}
+          <Readiness bind:machine {saved} {busy}/>
+        {/key}
         {#if machine.key.provider==='boat'}
           <label class="check"><input type="checkbox" bind:checked={machine.allow_snapshot}/> Permit paid resume from a stopped snapshot</label>
         {/if}
         <label class="check"><input type="checkbox" bind:checked={machine.enabled}/> Enable this machine</label>
         {#if machine.enabled}<label class="check"><input type="checkbox" bind:checked={machine.automatic}/> Allow all local bridge callers to wake without approval</label>{/if}
-        <p>Changing the resource, account or environment clears its mappings.</p>
+        <p>Changing the resource, account or environment resets confirmations and permissions. Saving that change clears mappings.</p>
       {:else}
         <label>Machine<select required disabled={!adding} bind:value={map.machine}>{#each registry.machines as e}<option value={e.machine.name}>{e.machine.name}</option>{/each}</select></label>
         <label>Origin environment ID<input required disabled={!adding} bind:value={map.origin}/></label>

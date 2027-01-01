@@ -40,7 +40,7 @@ In this example, `storefront` holds a lease on `build-box`. The budget belongs t
 **x64 developer preview** &nbsp; [T3 Wake migration](docs/windows.md#moving-from-t3-wake)
 
 1. Sign in to GitHub and download `t3fleet-windows-x64` from a successful [Actions build](https://github.com/115SHREYAS/t3fleet/actions/workflows/build.yml?query=branch%3Amain). Extract it and run setup. Windows may block the unsigned installer.
-2. [Connect a machine](docs/windows.md#connect-a-machine) with your signed-in provider CLI and verify the T3 link. Both providers start disabled. Paid Boat snapshot resume requires separate permission.
+2. [Connect a machine](docs/windows.md#connect-a-machine) with your signed-in provider CLI and [verify machine readiness](docs/windows.md#verify-machine-readiness). Both providers start disabled. Paid Boat snapshot resume requires separate permission.
 3. Select **Map project**, then [connect Fleet to T3 Code](docs/windows.md#connect-fleet-to-t3-code) with the bundled MCP bridge and skill. Try `sandbox_list` to check the mapping without waking anything.
 
 ## Local simulation

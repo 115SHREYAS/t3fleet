@@ -287,6 +287,68 @@ fn source<'a>(dir: &Path, db: &'a Database, owner: &'a RunOwner) -> SourceHost<'
 }
 
 #[tokio::test]
+async fn desktop_challenge_round_trip_with_a_simulated_t3_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = Listener::bind(dir).await.unwrap();
+    let core = Coordinator::open(
+        Arc::new(Database::open_registry(dir, dir).unwrap()),
+        Arc::new(NoWake),
+    )
+    .unwrap();
+    let server = tokio::spawn(listener.serve(core.clone()));
+    let mut machine = core.snapshot().unwrap().machines.remove(0).machine;
+    machine.key.account = "test".into();
+    machine.key.resource = "box".into();
+    machine.environment = "there".into();
+    core.save_machine(machine.clone()).unwrap();
+    let owner = RunOwner {
+        run_id: Uuid::new_v4(),
+        origin: "here".into(),
+        project: "local".into(),
+    };
+    let v = core
+        .begin_verification(t3fleet_core::ReadinessTarget {
+            machine: machine.name.clone(),
+            key: machine.key.clone(),
+            environment: machine.environment.clone(),
+            origin: owner.origin.clone(),
+        })
+        .unwrap();
+    let mut client = Client::connect(dir, &owner, Uuid::new_v4()).await;
+    let mut args = json!({"id":v.id,"origin":owner.origin});
+    assert_eq!(
+        client.call("sandbox_readiness", args.clone()).await["data"],
+        "declined"
+    );
+    core.allow_link_read(v.id, "here").unwrap();
+    let first = client.call("sandbox_readiness", args.clone()).await;
+    assert_eq!(first, json!({"result":"readiness","data":v.target}));
+    args["report"] =
+        json!({"target":first["data"],"observation":{"answered":{"environment":"there"}}});
+    let result = client.call("sandbox_readiness", args.clone()).await;
+    assert_eq!(result, json!({"result":"recorded"}));
+    assert_eq!(
+        client.call("sandbox_readiness", args).await["result"],
+        "blocked"
+    );
+    assert!(matches!(
+        core.verification(v.id, "here").unwrap().link,
+        Some(t3fleet_core::LinkObservation::Answered { .. })
+    ));
+    assert_eq!(
+        core.snapshot()
+            .unwrap()
+            .entry(&machine.name)
+            .unwrap()
+            .machine,
+        machine
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn three_destinations_two_parallel_writers_and_one_independent_test() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

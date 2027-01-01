@@ -4,6 +4,7 @@ use tokio::time::{Duration, Instant, sleep, timeout};
 
 pub struct Coordinator {
     state: Mutex<State>,
+    pub(crate) verification: Mutex<Option<Verification>>,
     store: Arc<dyn Store>,
     provider: Arc<dyn Provider>,
 }
@@ -43,6 +44,7 @@ impl Coordinator {
         store.save(&state)?;
         Ok(Arc::new(Self {
             state: Mutex::new(state),
+            verification: Mutex::new(None),
             store,
             provider,
         }))
@@ -65,6 +67,12 @@ impl Coordinator {
             next.journal.remove(i);
         }
         self.store.save(&next)?;
+        // A saved reassignment, even if later reversed, ends the desktop challenge.
+        if let Ok(mut pending) = self.verification.lock()
+            && pending.as_ref().is_some_and(|v| !v.target.matches(&next))
+        {
+            *pending = None;
+        }
         for t in &next.journal {
             if !guard
                 .journal
@@ -79,6 +87,15 @@ impl Coordinator {
     }
     pub fn snapshot(&self) -> Result<State, Reason> {
         Ok(self.state.lock().map_err(|_| Reason::Storage)?.clone())
+    }
+    pub fn begin_verification(&self, target: ReadinessTarget) -> Result<Verification, Reason> {
+        let state = self.state.lock().map_err(|_| Reason::Storage)?;
+        if !target.matches(&state) {
+            return Err(Reason::IdentityMismatch);
+        }
+        let check = Verification::new(target)?;
+        *self.verification.lock().map_err(|_| Reason::Storage)? = Some(check.clone());
+        Ok(check)
     }
     /// Desktop recovery only. Passive listings never load the ledger.
     pub fn outstanding_leases(&self) -> Result<Vec<Lease>, Reason> {
@@ -230,6 +247,7 @@ impl Coordinator {
             lease,
         };
         let result = match call {
+            Call::Readiness(r) => self.report_readiness(r),
             Call::List(f) => self.snapshot().and_then(|mut s| {
                 if f.project
                     .iter()

@@ -14,6 +14,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace
+      - run: python3 tests/readiness.py
       - run: python3 tests/bridge.py target/debug
         timeout-minutes: 2
       - run: node --test tests/workflow.test.mjs

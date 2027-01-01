@@ -21,10 +21,29 @@ A new registry has two disabled entries with no resource IDs. Select one under *
 | Boat | Windows, at `%USERPROFILE%\.ascii\bin\boat.exe` | The stopped machine has a snapshot and you permit paid resume. |
 
 1. Enter your resource ID. Use **Test provider connection** to resolve the account and resource IDs. Keep tokens and passwords out of setup fields. Testing and enabling contact the provider and can start Ubuntu.
-2. Verify the T3 service starts with the machine, the link points to the right environment ID, the agent can sign in and the address survives resume. A live T3 connection check can itself wake the machine. Confirm only the checks you've completed.
+2. Save the machine with its T3 environment ID. Reopen **Edit setup** and select [Verify machine readiness](#verify-machine-readiness), or confirm the checks manually. A live T3 connection can wake the machine and incur charges.
 3. Enable and save the machine. **Ask every time** is the default. Automatic mode allows every local caller with access to the bridge to wake this machine without approval.
 
 For Boat, give T3 a runtime estimate. Fleet checks the snapshot lifetime before resume and the running timer before dispatch. Each must cover the estimate plus 60 seconds. An unknown or short timer blocks work. Fleet never extends it.
+
+## Verify machine readiness
+
+Start with the correct account, resource and destination environment IDs. Verify the association yourself. T3 identifies a server by environment ID and cannot confirm which cloud resource hosts it. Save new IDs while disabled, then reopen **Machines → Edit setup**. Existing saved confirmations remain yours. Reassigning a destination clears the draft confirmations and permissions, and saving a reassignment clears its mappings subject to existing protections.
+
+**Verify machine readiness** starts a ten-minute local review. It does not test a connection. Fleet reads only the local T3 environment ID from `userdata/environment-id` under `T3CODE_HOME` or the default Windows user’s `.t3`. A missing ID, invalid destination or conflicting mapping origin leaves manual confirmation available.
+
+| Check | How to gather evidence | What to review |
+| --- | --- | --- |
+| Windows link | With the [matching Fleet bridge and skill](#connect-fleet-to-t3-code), authorize one read, copy the prompt and send it in local T3. **This can wake the selected machine and incur charges.** | The initiating agent reports the exact ID returned by a targeted `t3_environment_read`. Review denials or unknowns in T3. |
+| Startup | In an already open Linux terminal on the destination, review and run the optional Python 3 check as the T3 service user. Paste only its last JSON line in Fleet. Opening a connection may wake a machine. | The check requires a matching environment ID, a matching installed T3 service, an active and persistently enabled user unit and systemd lingering. This verifies configuration. For other service managers check boot behavior manually. |
+| Agent sign-in | The same diagnostic checks `codex login status` with the current user's Codex home. | Credentials may be expired or belong to another profile. Confirm the intended T3 agent and a recent successful request yourself. No job is submitted. |
+| Address after resume | Compare the destination address before and after a separately authorized resume. | Confirm the same address reaches the same environment without relinking. Fleet never cycles power to test this. |
+
+Review the results and use **Confirm** to accept detected startup or link evidence together. Check remaining items manually. **Save machine** persists your confirmations. Enabling, automatic wakes and paid snapshot resume are separate choices. Saving an enabled machine still performs the existing provider identity check.
+
+Evidence is advisory. The bridge accepts a single scoped agent report, and the Linux result is supplied by the user. Neither is a signed attestation. Closing the editor, ending or replacing a request, an identity mismatch, timeout or restart invalidates the review. Ending a review cannot retract a read already issued. Fleet stores no raw CLI output or report history. Per-job checks still apply.
+
+The [T3 CLI](https://t3.codes/docs/cli) lists links with a live check across destinations. Fleet deliberately avoids that operation and its agent equivalent. Local T3 settings, provider metadata and model catalogs cannot establish remote readiness. The agent tools are available inside T3. Fleet's MCP bridge only receives the scoped observation.
 
 ## Map a project
 
@@ -39,11 +58,12 @@ Mapping and waking never transfer local edits. Changing the machine's account, r
 
 1. On the originating Windows host, register a stdio server named `t3fleet` at T3 environment scope using `t3_mcp_server_update`. Set the command to the absolute installed path of `t3fleet-mcp.exe`, with no arguments or credentials.
 2. Copy the entire [`skills/t3fleet` directory](../skills/t3fleet), including `agents/`, into the originating Codex user's skills directory. Use a single wake workflow per machine. If an existing preflight already sent a wake, wait for T3 to reconnect.
-3. Open new sessions in two unrelated projects. Verify the [skill](../skills/t3fleet/SKILL.md) and all five tools below are visible. Test only `sandbox_list` for this check.
+3. Open new sessions in two unrelated projects. Verify the [skill](../skills/t3fleet/SKILL.md) and all six tools below are visible. Test only `sandbox_list` for this check.
 
 | MCP tool | Purpose |
 | --- | --- |
 | `sandbox_list` | Read cached machines, settings and mappings locally. |
+| `sandbox_readiness` | Claim a one-time request approved in Fleet and report the targeted T3 link check. |
 | `sandbox_prepare` | Request, poll or cancel a wake, report a connection or check runtime. |
 | `sandbox_lease_acquire` | Record one verified job destination before delegation. |
 | `sandbox_lease_status` | Look up that job's local lease. |

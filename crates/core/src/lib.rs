@@ -2,11 +2,13 @@
 mod budget;
 mod coordinator;
 mod lease;
+mod readiness;
 mod scheduler;
 use async_trait::async_trait;
 pub use budget::*;
 pub use coordinator::*;
 pub use lease::*;
+pub use readiness::*;
 pub use scheduler::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -226,6 +228,7 @@ impl Request {
 )]
 pub enum Call {
     List(Filter),
+    Readiness(ReadinessRequest),
     Prepare(Request),
     LeaseAcquire(LeaseRequest),
     LeaseStatus(LeaseOwner),
@@ -331,6 +334,7 @@ pub trait Store: Send + Sync + 'static {
 #[serde(tag = "result", content = "data", rename_all = "snake_case")]
 pub enum Reply {
     Cached(State),
+    Readiness(ReadinessTarget),
     Ticket(Ticket),
     Lease {
         #[serde(flatten)]

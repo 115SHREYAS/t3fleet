@@ -102,18 +102,21 @@ esac
             rpc(p, "notifications/initialized", {}, True)
             tools = {x["name"]: x["inputSchema"] for x in rpc(p, "tools/list", {})["tools"]}
             assert set(tools) == {"sandbox_list", "sandbox_prepare", "sandbox_lease_acquire",
-                                  "sandbox_lease_status", "sandbox_lease_release"}
+                                  "sandbox_lease_status", "sandbox_lease_release", "sandbox_readiness"}
+            assert set(tools["sandbox_readiness"]["required"]) == {"id", "origin"}
             assert set(tools["sandbox_lease_acquire"]["required"]) == {
                 "job_id", "mapping", "key", "environment", "duration_secs"}
             for name in ("sandbox_lease_status", "sandbox_lease_release"):
                 assert set(tools[name]["required"]) == {"job_id", "origin", "project"}
+        assert tool(0, "sandbox_readiness", dict(id=str(uuid.uuid4()), origin="here")) == {
+            "result": "blocked", "data": "missing_ticket"}
         for n in range(20):
             assert tool(n%2, "sandbox_list", {})["result"] == "cached"
         assert not (home / "calls").exists()
         args = [dict(machine="test", origin="here", project=x["project"], request_id=str(uuid.uuid4()),
                      expected_key=machine["key"], expected_environment=machine["environment"], runtime_secs=100) for x in maps]
         if mode == "share":
-            for change in (dict(expected_environment="other"), dict(expected_key=dict(machine["key"], resource="bx_other"))):
+            for change in (dict(expected_environment="other"), dict(expected_key=dict(machine["key"], resource="bx_mock"))):
                 reply = tool(0, "sandbox_prepare", dict(args[0], action="prepare", **change))
                 assert reply == dict(result="blocked", data="identity_mismatch"), reply
             reply = tool(0, "sandbox_prepare", dict(args[0], action="poll"))
