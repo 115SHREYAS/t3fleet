@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/115SHREYAS/t3fleet/releases"><strong>Download for Windows</strong></a> &nbsp;·&nbsp;
   <a href="#windows-setup"><strong>Windows setup</strong></a> &nbsp;·&nbsp;
   <a href="#local-simulation">Local demo</a> &nbsp;·&nbsp;
   <a href="docs/development.md">Build</a>
@@ -39,7 +40,7 @@ In this example, `storefront` holds a lease on `build-box`. The budget belongs t
 
 **x64 developer preview** &nbsp; [T3 Wake migration](docs/windows.md#moving-from-t3-wake)
 
-1. Sign in to GitHub and download `t3fleet-windows-x64` from a successful [Actions build](https://github.com/115SHREYAS/t3fleet/actions/workflows/build.yml?query=branch%3Amain). Extract it and run setup. Windows may block the unsigned installer.
+1. Open [Releases](https://github.com/115SHREYAS/t3fleet/releases) and download the Windows x64 `-setup.exe` under **Assets**. No GitHub account is required. Windows may block the unsigned installer. If no release is available yet, see [development builds](docs/windows.md#development-builds).
 2. [Connect a machine](docs/windows.md#connect-a-machine) with your signed-in provider CLI and [verify machine readiness](docs/windows.md#verify-machine-readiness). Both providers start disabled. Paid Boat snapshot resume requires separate permission.
 3. Select **Map project**, then [connect Fleet to T3 Code](docs/windows.md#connect-fleet-to-t3-code) with the bundled MCP bridge and skill. Try `sandbox_list` to check the mapping without waking anything.
 
