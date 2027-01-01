@@ -6,10 +6,15 @@ One tray app serves all the T3 Code projects in your Windows account. You need W
 
 ## Install the preview
 
-Open a successful [build on main](https://github.com/115SHREYAS/t3fleet/actions/workflows/build.yml?query=branch%3Amain) while signed in to GitHub. Download the `t3fleet-windows-x64` artifact and extract it, or [build the installer locally](development.md).
+Open [Releases](https://github.com/115SHREYAS/t3fleet/releases) and choose the Windows x64 `-setup.exe` under **Assets**. Published previews are available without signing in. To verify the download, run `Get-FileHash -Algorithm SHA256` with the path to the installer in PowerShell and compare the hash with `SHA256SUMS` from the same release.
 
-- **Installer** — Run the setup executable for the current user. The preview is unsigned. Smart App Control blocked the installer on the test host. See the [release checks](milestones.md) before installing.
-- **Portable** — Keep `t3fleet.exe`, `t3fleet-mcp.exe` and the supplied `WebView2Loader.dll` together. You'll also need the [skill directory](../skills/t3fleet) for the agent.
+Run the setup executable for the current user. The preview is unsigned. Smart App Control blocked the installer on the test host. See the [release checks](milestones.md) before installing.
+
+### Development builds
+
+For unreleased changes, sign in to GitHub, open a successful [build on main](https://github.com/115SHREYAS/t3fleet/actions/workflows/build.yml?query=branch%3Amain), download `t3fleet-windows-x64` and extract it. You can also [build the installer locally](development.md).
+
+For portable use, keep `t3fleet.exe`, `t3fleet-mcp.exe` and any supplied `WebView2Loader.dll` together. You'll also need the [skill directory](../skills/t3fleet) for the agent.
 
 ## Connect a machine
 

@@ -1,5 +1,13 @@
 name: Build T3 Fleet
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish from main (v0.1.0-preview.1 or v0.1.0). Leave blank to build only."
+        type: string
+        required: false
 permissions:
   contents: read
 jobs:
@@ -7,6 +15,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check release version
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: python
+        run: |
+          import json, os, re, tomllib
+          from pathlib import Path
+
+          if os.environ["GITHUB_REF"] != "refs/heads/main":
+              raise SystemExit("Publish releases from main only.")
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          for name in ("tauri.conf.json", "package.json"):
+              if json.loads((Path("apps/desktop") / name).read_text())["version"] != version:
+                  raise SystemExit(f"{name} must match workspace version {version}.")
+          tag = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)(-preview\.[1-9][0-9]*)?", os.environ["RELEASE_TAG"])
+          if not tag or tag[1] != version:
+              raise SystemExit(f"Use v{version} or v{version}-preview.N with a positive preview number.")
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -36,3 +62,43 @@ jobs:
           name: t3fleet-windows-x64
           path: artifacts/
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != ''
+    needs: [portable, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: t3fleet-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: t3fleet-windows-x64
+      - name: Publish the tested Windows installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          version=${RELEASE_TAG#v}
+          installer="T3 Fleet_${version%%-*}_x64-setup.exe"
+          asset="T3-Fleet-${RELEASE_TAG}-windows-x64-setup.exe"
+          # The Windows manifest uses CRLF and also lists the two standalone binaries.
+          tr -d '\r' < SHA256SUMS | sha256sum --check --strict
+          mv -- "$installer" "$asset"
+          sha256sum "$asset" > SHA256SUMS
+
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<< "$refs"; then
+            echo "::error::Tag $RELEASE_TAG already exists. Choose a new version."
+            exit 1
+          fi
+
+          flags=()
+          if [[ "$RELEASE_TAG" == *-preview.* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" "$asset" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "T3 Fleet $RELEASE_TAG" --generate-notes "${flags[@]}" \
+            --notes "Download **$asset** for Windows x64. This installer is unsigned and Windows may block it. [Setup guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/windows.md)"

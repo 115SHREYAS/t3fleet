@@ -1,5 +1,40 @@
 # Build and test T3 Fleet
 
+## Publish a Windows release
+
+Pushes and pull requests run checks and build the installer. Only a manual run on `main` with a **release tag** publishes a release. Leave the field blank for a test build. The workflow creates the tag itself.
+
+### First preview
+
+1. Merge the changes you want to ship into `main`. Review the [Windows release checks](milestones.md), including the unsigned installer warning.
+2. Open [Actions → Build T3 Fleet](https://github.com/115SHREYAS/t3fleet/actions/workflows/build.yml), select **Run workflow** and choose `main`.
+3. Enter `v0.1.0-preview.1` and select **Run workflow**. This publishes publicly after the checks pass. There is no separate approval step.
+4. When the **release** job succeeds, open [Releases](https://github.com/115SHREYAS/t3fleet/releases) in a signed-out window. Check the **Pre-release** label and download the setup executable and `SHA256SUMS` under **Assets**. [Verify the download](windows.md#install-the-preview) before sharing the release link.
+
+The workflow tags the exact commit it tested. It uses the Windows installer that passed installation, reinstallation and removal, verifies the build checksums and generates release notes. The built-in GitHub token has write access only in the release job.
+
+### Later releases
+
+Use the same form whenever a change is ready for users. Pick a fresh tag each time.
+
+| Change | Example tag | What to update before running |
+| --- | --- | --- |
+| Another preview | `v0.1.0-preview.2` | Increase the preview number only |
+| First stable build | `v0.1.0` | Drop the preview suffix |
+| Bug fix after 0.1.0 | `v0.1.1` | Bump the app version to `0.1.1` |
+| New features | `v0.2.0` | Bump the app version to `0.2.0` |
+
+The preview number appears on GitHub and in the download filename. Windows sees the same numeric app version throughout a preview cycle, so it may offer a reinstall.
+
+For a new numeric version, update `workspace.package.version` in [Cargo.toml](../Cargo.toml) and `version` in [tauri.conf.json](../apps/desktop/tauri.conf.json). From the repo root, update the desktop package and refresh both lockfiles. Replace `0.1.1` with your new version.
+
+```sh
+npm --prefix apps/desktop version 0.1.1 --no-git-tag-version
+cargo tree --workspace --depth 0
+```
+
+Commit the updated manifests and both lockfiles, then merge into `main` before launching the workflow. If publishing fails, check [Releases](https://github.com/115SHREYAS/t3fleet/releases) for a partial draft and [Tags](https://github.com/115SHREYAS/t3fleet/tags) for an existing tag before retrying. The workflow refuses to reuse a tag.
+
 ## Build the Windows installer
 
 Install stable Rust with the Windows MSVC toolchain, Visual C++ build tools, the Windows SDK, Node 24, npm and WebView2. In PowerShell, run the following from the repository root.
