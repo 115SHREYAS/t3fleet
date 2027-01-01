@@ -5,7 +5,7 @@
   import RunActivity from './RunActivity.svelte'
   import {readRuns,type RunActivity as Run} from './budgets'
   import icon from '../icons/icon.png'
-  import { read,readLeases,releaseLease,review,type Lease,probe,signIn,setup,date,powerLabels,activity,describe,active,emptyMachine,type Machine,type Mapping,type Snapshot } from './model'
+  import { read,readLeases,releaseLease,review,type Lease,probe,configure,signIn,setup,date,powerLabels,activity,describe,active,emptyMachine,type Machine,type Mapping,type Snapshot } from './model'
   const pages = [{name:'Machines',icon:Monitor},{name:'Projects',icon:FolderGit2},{name:'Activity',icon:History}]
   let page=$state('Machines')
   let selected=$state('')
@@ -64,7 +64,7 @@
     event.preventDefault()
     if(editor==='machine')void execute(async()=>{
       if(adding&&registry.machines.some(e=>e.machine.name===machine.name))throw 'id_conflict'
-      await invoke('configure',{machine});selected=machine.name
+      await configure(machine);selected=machine.name
     },true)
     else void execute(()=>invoke('mapping',{value:map,remove:false}),true)
   }

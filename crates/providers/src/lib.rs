@@ -1,7 +1,11 @@
 //! Fixed CLI invocations. Provider output is untrusted and never included in errors or tracing.
 use async_trait::async_trait;
 use serde_json::Value;
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    path::PathBuf,
+    process::{Output, Stdio},
+    time::Duration,
+};
 use t3fleet_core::*;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
@@ -11,6 +15,23 @@ use tokio::{
 };
 
 pub struct Cli;
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Inspect,
+    CheckConnection,
+    Wake,
+}
+impl Operation {
+    fn limit_secs(self, provider: Kind) -> u64 {
+        match (self, provider) {
+            (Self::CheckConnection, Kind::Instabox) if cfg!(windows) => 30,
+            (Self::Wake, Kind::Instabox) => 55,
+            (Self::Wake, Kind::Boat) => 110,
+            _ => 10,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct Invocation {
     executable: PathBuf,
@@ -41,7 +62,8 @@ pub fn trusted_cli(kind: Kind, path: &str) -> Result<String, Reason> {
     }
     Ok(path.into())
 }
-fn invocation(m: &Machine, target: &str, wake: bool) -> Result<Invocation, Reason> {
+fn invocation(m: &Machine, target: &str, op: Operation) -> Result<Invocation, Reason> {
+    let wake = op == Operation::Wake;
     if !valid_id(target) {
         return Err(Reason::InvalidInput);
     }
@@ -78,7 +100,11 @@ fn invocation(m: &Machine, target: &str, wake: bool) -> Result<Invocation, Reaso
                         "Ubuntu".into(),
                         "--exec".into(),
                         "/usr/bin/timeout".into(),
-                        if wake { "55s" } else { "9s" }.into(),
+                        if wake {
+                            "55s".into()
+                        } else {
+                            format!("{}s", op.limit_secs(Kind::Instabox) - 1)
+                        },
                         cli,
                     ],
                 )
@@ -130,8 +156,7 @@ fn classify(bytes: &[u8]) -> Reason {
         Reason::ProviderFailed
     }
 }
-async fn run(m: &Machine, target: &str, wake: bool) -> Result<Vec<u8>, Reason> {
-    let i = invocation(m, target, wake)?;
+async fn execute(i: Invocation) -> Result<Output, Reason> {
     let mut cmd = Command::new(i.executable);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
@@ -145,25 +170,41 @@ async fn run(m: &Machine, target: &str, wake: bool) -> Result<Vec<u8>, Reason> {
         .map_err(|_| Reason::MissingCli)?;
     let stdout = child.stdout.take().ok_or(Reason::ProviderFailed)?;
     let stderr = child.stderr.take().ok_or(Reason::ProviderFailed)?;
-    let limit = if !wake {
-        10
-    } else if m.key.provider == Kind::Boat {
-        110
-    } else {
-        55
-    };
-    let (out, mut err, status) = timeout(Duration::from_secs(limit), async {
-        tokio::try_join!(bounded(stdout), bounded(stderr), async {
-            child.wait().await.map_err(|_| Reason::ProviderFailed)
-        })
+    let (stdout, stderr, status) = tokio::try_join!(bounded(stdout), bounded(stderr), async {
+        child.wait().await.map_err(|_| Reason::ProviderFailed)
+    })?;
+    Ok(Output {
+        stdout,
+        stderr,
+        status,
     })
-    .await
-    .map_err(|_| Reason::Deadline)??;
-    if !status.success() {
-        err.extend(out);
-        return Err(classify(&err));
+}
+
+async fn run(
+    m: &Machine,
+    target: &str,
+    op: Operation,
+    launch: impl AsyncFnOnce(Invocation) -> Result<Output, Reason>,
+) -> Result<Vec<u8>, Reason> {
+    let i = invocation(m, target, op)?;
+    // Start the overall deadline before launching WSL. The Linux timer starts only after boot.
+    let limit = Duration::from_secs(op.limit_secs(m.key.provider));
+    let mut output = timeout(limit, launch(i))
+        .await
+        .map_err(|_| Reason::Deadline)??;
+    if !output.status.success() {
+        // GNU timeout reports 124 when the inner CLI deadline expires.
+        if cfg!(windows)
+            && op == Operation::CheckConnection
+            && m.key.provider == Kind::Instabox
+            && output.status.code() == Some(124)
+        {
+            return Err(Reason::Deadline);
+        }
+        output.stderr.extend(output.stdout);
+        return Err(classify(&output.stderr));
     }
-    Ok(out)
+    Ok(output.stdout)
 }
 fn timestamp(v: &Value) -> Result<Option<u64>, Reason> {
     if v.is_null() {
@@ -269,13 +310,17 @@ fn parse(provider: Kind, bytes: &[u8], at: u64) -> Result<(Key, Observation), Re
 
 impl Cli {
     /// Only the desktop's deliberate metadata test can resolve a name into a new immutable key.
-    pub async fn resolve(m: &Machine) -> Result<(Key, Observation), Reason> {
+    pub async fn check_connection(m: &Machine) -> Result<(Key, Observation), Reason> {
+        Self::resolve(m, Operation::CheckConnection).await
+    }
+
+    async fn resolve(m: &Machine, op: Operation) -> Result<(Key, Observation), Reason> {
         let target = if m.key.resource.is_empty() {
             &m.name
         } else {
             &m.key.resource
         };
-        let bytes = run(m, target, false).await?;
+        let bytes = run(m, target, op, execute).await?;
         let (key, o) = parse(m.key.provider, &bytes, now())?;
         if (!m.key.account.is_empty() && key.account != m.key.account)
             || (!m.key.resource.is_empty() && key.resource != m.key.resource)
@@ -288,14 +333,16 @@ impl Cli {
 #[async_trait]
 impl Provider for Cli {
     async fn inspect(&self, m: &Machine) -> Result<Observation, Reason> {
-        let (key, o) = Self::resolve(m).await?;
+        let (key, o) = Self::resolve(m, Operation::Inspect).await?;
         if key != m.key {
             return Err(Reason::IdentityMismatch);
         }
         Ok(o)
     }
     async fn wake(&self, m: &Machine) -> Result<(), Reason> {
-        run(m, &m.key.resource, true).await.map(|_| ())
+        run(m, &m.key.resource, Operation::Wake, execute)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -304,6 +351,101 @@ mod tests {
     use super::*;
     const INSTA: &[u8] = include_bytes!("../../../tests/fixtures/instabox.json");
     const BOAT: &[u8] = include_bytes!("../../../tests/fixtures/boat.json");
+
+    #[test]
+    fn only_windows_instabox_setup_gets_extra_time() {
+        use Operation::*;
+        assert_eq!(
+            CheckConnection.limit_secs(Kind::Instabox),
+            if cfg!(windows) { 30 } else { 10 }
+        );
+        assert_eq!(CheckConnection.limit_secs(Kind::Boat), 10);
+        assert_eq!(Inspect.limit_secs(Kind::Instabox), 10);
+        assert_eq!(Inspect.limit_secs(Kind::Boat), 10);
+        assert_eq!(Wake.limit_secs(Kind::Instabox), 55);
+        assert_eq!(Wake.limit_secs(Kind::Boat), 110);
+    }
+
+    #[cfg(windows)]
+    mod wsl {
+        use super::*;
+        use std::os::windows::process::ExitStatusExt;
+        use tokio::time::{Instant, sleep};
+
+        fn machine() -> Machine {
+            let mut m = State::defaults().machines.remove(0).machine;
+            m.cli = "/home/test/.local/bin/instabox".into();
+            m
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_connection_check_succeeds() {
+            let m = machine();
+            let bytes = run(&m, &m.name, Operation::CheckConnection, async |i| {
+                assert_eq!(
+                    i.args,
+                    [
+                        "-d",
+                        "Ubuntu",
+                        "--exec",
+                        "/usr/bin/timeout",
+                        "29s",
+                        "/home/test/.local/bin/instabox",
+                        "get",
+                        "instabox",
+                        "--json"
+                    ]
+                );
+                sleep(Duration::from_secs(20)).await;
+                Ok(Output {
+                    status: Default::default(),
+                    stdout: INSTA.to_vec(),
+                    stderr: vec![],
+                })
+            })
+            .await
+            .unwrap();
+            let (key, _) = parse(Kind::Instabox, &bytes, 10).unwrap();
+            assert_eq!(key.resource, "vm_123");
+            assert_eq!(key.account, "org_test");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn startup_and_lookup_share_one_deadline() {
+            let m = machine();
+            let start = Instant::now();
+            let result = run(&m, &m.name, Operation::CheckConnection, async |_| {
+                sleep(Duration::from_secs(8)).await;
+                sleep(Duration::from_secs(25)).await;
+                Err(Reason::ProviderFailed)
+            })
+            .await;
+            assert_eq!(result, Err(Reason::Deadline));
+            assert_eq!(start.elapsed(), Duration::from_secs(30));
+        }
+
+        #[tokio::test]
+        async fn inner_timeout_is_specific_to_the_connection_check() {
+            let m = machine();
+            for (op, inner, reason) in [
+                (Operation::CheckConnection, "29s", Reason::Deadline),
+                (Operation::Inspect, "9s", Reason::ProviderFailed),
+                (Operation::Wake, "55s", Reason::ProviderFailed),
+            ] {
+                let result = run(&m, "vm_123", op, async |i| {
+                    assert_eq!(i.args[4], inner);
+                    Ok(Output {
+                        status: std::process::ExitStatus::from_raw(124),
+                        stdout: vec![],
+                        stderr: vec![],
+                    })
+                })
+                .await;
+                assert_eq!(result, Err(reason));
+            }
+        }
+    }
+
     #[test]
     fn auto_suspension_is_required() {
         let (key, o) = parse(Kind::Instabox, INSTA, 10).unwrap();
@@ -365,10 +507,10 @@ mod tests {
         let mut s = State::defaults();
         let m = &mut s.machines[0].machine;
         m.cli = "/home/test/.local/bin/instabox".into();
-        assert!(invocation(m, "--login", false).is_err());
-        assert!(invocation(m, "x; echo", true).is_err());
+        assert!(invocation(m, "--login", Operation::CheckConnection).is_err());
+        assert!(invocation(m, "x; echo", Operation::Wake).is_err());
         assert!(
-            invocation(m, "vm_1", true)
+            invocation(m, "vm_1", Operation::Wake)
                 .unwrap()
                 .args
                 .ends_with(&["wake".into(), "vm_1".into()])
@@ -377,7 +519,7 @@ mod tests {
         let m = &mut s.machines[1].machine;
         m.cli = trusted_cli(Kind::Boat, "").unwrap();
         assert_eq!(
-            invocation(m, "bx_mock", true).unwrap().args,
+            invocation(m, "bx_mock", Operation::Wake).unwrap().args,
             ["--no-update", "--json", "resume", "bx_mock"]
         );
     }

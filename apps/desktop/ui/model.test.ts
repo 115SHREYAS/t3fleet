@@ -1,6 +1,21 @@
-import {describe,expect,it} from 'vitest'
-import {active,activity,describe as message,emptyMachine,setup,snapshot,type Ticket} from './model'
+import {describe,expect,it,vi} from 'vitest'
+import {invoke} from '@tauri-apps/api/core'
+import {active,activity,configure,describe as message,emptyMachine,probe,setup,snapshot,type Ticket} from './model'
+
+vi.mock('@tauri-apps/api/core',()=>({invoke:vi.fn()}))
+
 describe('machine evidence',()=>{
+  it('explains the WSL deadline only for InstaBox connection checks',async()=>{
+    const m=emptyMachine()
+    vi.mocked(invoke).mockRejectedValue('deadline')
+    await expect(probe(m)).rejects.toMatch(/InstaBox.*30-second.*Ubuntu.*WSL/)
+    await expect(configure(m)).rejects.toBe('deadline')
+    m.enabled=true
+    await expect(configure(m)).rejects.toMatch(/InstaBox.*30-second.*Ubuntu.*WSL/)
+    m.key.provider='boat'
+    await expect(probe(m)).rejects.toBe('deadline')
+    expect(message('deadline')).toBe('The operation timed out.')
+  })
   it('requires stage-specific checks',()=>{
     const m=emptyMachine()
     expect(setup(m)).toBe('Check provider identity')

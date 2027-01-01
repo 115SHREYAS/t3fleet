@@ -35,7 +35,18 @@ export type Mapping = z.infer<typeof mapping>
 export type Ticket = z.infer<typeof ticket>
 export type Snapshot = z.infer<typeof snapshot>
 export const read = async () => snapshot.parse(await invoke<unknown>('cached'))
-export const probe = async (machine:Machine) => z.tuple([key,observation]).parse(await invoke<unknown>('probe',{machine}))
+async function machineCommand(command:'probe'|'configure',machine:Machine) {
+  const checksInstaBox=machine.key.provider==='instabox'&&(command==='probe'||machine.enabled)
+  try {
+    return await invoke<unknown>(command,{machine})
+  } catch(error) {
+    if(checksInstaBox&&error==='deadline')
+      throw 'The InstaBox check timed out. The 30-second limit includes Ubuntu startup. Check that Ubuntu opens in WSL, then try again.'
+    throw error
+  }
+}
+export const probe = async (machine:Machine) => z.tuple([key,observation]).parse(await machineCommand('probe',machine))
+export const configure = (machine:Machine) => machineCommand('configure',machine)
 export const signIn = async (enabled:boolean|null) => z.boolean().parse(await invoke<unknown>('launch',{enabled}))
 export function emptyMachine(): Machine {
   return {name:'',key:{provider:'instabox',account:'',resource:''}, environment:'',cli:'',

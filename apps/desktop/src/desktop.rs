@@ -58,7 +58,7 @@ fn launch(app: AppHandle, enabled: Option<bool>) -> Result<bool, Reason> {
 #[tauri::command]
 async fn probe(core: Core<'_>, mut machine: Machine) -> Result<(Key, Observation), Reason> {
     machine.cli = trusted_cli(machine.key.provider, &machine.cli)?;
-    let (key, observation) = Cli::resolve(&machine).await?;
+    let (key, observation) = Cli::check_connection(&machine).await?;
     if core
         .snapshot()?
         .entry(&machine.name)
@@ -76,7 +76,7 @@ async fn configure(core: Core<'_>, mut machine: Machine) -> Result<(), Reason> {
             return Err(Reason::SetupRequired);
         }
         // Confirm the identity using provider metadata before enabling automation.
-        let (key, observation) = Cli::resolve(&machine).await?;
+        let (key, observation) = Cli::check_connection(&machine).await?;
         let name = machine.name.clone();
         core.save_machine(machine)?;
         return core.observe(&name, &key, observation);
