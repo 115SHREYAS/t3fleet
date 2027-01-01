@@ -12,7 +12,7 @@ cargo test --locked -p t3fleet-local --test temporary --test scheduler --test so
 node --test tests/workflow.test.mjs
 ```
 
-The [three-environment test](../apps/mcp/tests/feature.rs) uses real local MCP processes, private sockets, an isolated registry and disposable Git repositories. The [host setup](../README.md#local-scheduling-and-three-environment-run) and [source instructions](../README.md#local-source-simulation) describe the APIs. All timestamps below use seconds.
+The [three-environment test](../apps/mcp/tests/feature.rs) uses real local MCP processes, private sockets, an isolated registry and disposable Git repositories. The [host setup](simulation.md#schedule-and-dispatch-jobs) and [source instructions](simulation.md#prepare-and-verify-source) describe the APIs. All timestamps below use seconds.
 
 1. Open a run for one origin and project, capped at three allocations, 600 seconds and 150 USD millionths. Reserve two 300-second writer allocations at 10 millionths per started minute. Fleet journals each operation UUID and exact simulated destination before creation.
 2. Place two fresh jobs, verify each pin, checkout and simulated login, then submit once per job UUID. The writers run concurrently. Recover the lost frontend reply after coordinator restart using the original T3 request ID. Cancel the queued job. Export, independently import and release each finished writer. The fixture removes both writer checkouts. An unreachable link receives no dispatch and retains a verified unchanged pack before release.
